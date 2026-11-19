@@ -40,31 +40,41 @@ def tint(c, t=0.88):
 # (scene, title, subtitle, seconds)
 STEPS = [
     ("backup", "Connect and take the backup lock",
-     "LOCK INSTANCE FOR BACKUP blocks DDL; INSERT/UPDATE/DELETE keep running", 3.6),
+     "LOCK INSTANCE FOR BACKUP blocks DDL; INSERT/UPDATE/DELETE keep running", 5.0),
     ("backup", "Start copying the redo log",
-     "From the latest checkpoint LSN into xtrabackup_logfile, every second", 3.6),
+     "From the latest checkpoint LSN into xtrabackup_logfile, every second", 5.0),
     ("backup", "Copy InnoDB tablespaces in parallel",
-     "--parallel threads copy ibdata1, undo and .ibd files while redo keeps flowing", 4.8),
+     "--parallel threads copy ibdata1, undo and .ibd files while redo keeps flowing", 6.7),
     ("backup", "Copy non-InnoDB files",
-     "MyISAM, CSV, .sdi ... copied under the backup lock", 3.6),
+     "MyISAM, CSV, .sdi ... copied under the backup lock", 5.0),
     ("backup", "Pin the consistency point",
-     "Main thread reads LSN, binlog position and GTID in one query", 4.8),
+     "Main thread reads LSN, binlog position and GTID in one query", 6.7),
     ("backup", "Stop redo copy at that LSN",
-     "Redo copier catches up to the log_status LSN, then exits", 3.2),
+     "Redo copier catches up to the log_status LSN, then exits", 4.5),
     ("backup", "Unlock and write metadata",
-     "xtrabackup_checkpoints records to_lsn (checkpoint) and last_lsn (stop)", 4.0),
-    ("prepare", "Prepare: load the backup",
-     "xtrabackup --prepare starts InnoDB recovery on the backup copy, server not needed", 3.6),
-    ("prepare", "Roll forward: apply redo",
-     "Every page is brought to last_lsn, one consistent point in time", 4.4),
+     "xtrabackup_checkpoints records to_lsn (checkpoint) and last_lsn (stop)", 5.6),
+    ("prepare", "Prepare: start InnoDB recovery on the backup",
+     "xtrabackup runs InnoDB inside itself; the server is not needed", 6.5),
+    ("prepare", "Scan the redo, build a hash table",
+     "Main thread reads redo in 64 KB chunks and groups records by page", 7.5),
+    ("prepare", "Hash full: read the pages",
+     "Async reads of every page in the hash, by the read I/O threads", 7.0),
+    ("prepare", "Compare LSNs and apply",
+     "Apply a record only if its LSN >= page LSN; else it is already on the page", 8.5),
+    ("prepare", "Flush the batch, repeat",
+     "Page cleaner writes dirty pages; hash emptied; scan continues", 8.0),
+    ("prepare", "InnoDB starts normally",
+     "New redo files; undo headers give the list of unfinished transactions", 7.0),
     ("prepare", "Roll back unfinished transactions",
-     "Skipped with --apply-redo-only (incremental chains, all but the last)", 4.0),
-    ("prepare", "Backup is prepared",
-     "New redo files are created; backup_type = full-prepared", 3.2),
+     "Rollback thread applies undo: pages change and new redo is written", 7.5),
+    ("prepare", "Shut down: backup is prepared",
+     "Dirty pages flushed, checkpoint, InnoDB shuts down", 6.5),
     ("restore", "Restore: --copy-back",
-     "Into an empty datadir: undo, ibdata1, binlog first, then the rest in parallel", 5.2),
+     "Into an empty datadir: undo, ibdata1, binlog first, then the rest in parallel", 7.3),
 ]
 N_STEPS = len(STEPS)
+PREP0 = [s[0] for s in STEPS].index("prepare")
+REST0 = [s[0] for s in STEPS].index("restore")
 
 # ---------------------------------------------------------------- geometry
 SRV_X, SRV_W = 16, 200
@@ -151,7 +161,7 @@ def step_starts():
 
 
 STARTS, TOTAL = step_starts()
-BACKUP_END = STARTS[7]
+BACKUP_END = STARTS[PREP0]
 START_LSN = 1000           # checkpoint LSN when redo copy starts
 LSN0 = START_LSN + 20      # server LSN at t=0 (checkpoint lags current)
 T_STATUS = STARTS[4] + 0.45 * STEPS[4][3]   # moment log_status is read
@@ -259,7 +269,7 @@ def header(c, idx, p):
         col = sc if i <= idx else LINE
         c.circle(x - r, 32, r, fill=col)
         x -= 2 * r + 5
-        if i in (7, 11):
+        if i in (PREP0, REST0):
             x -= 8
     lbl = {"backup": "xtrabackup --backup", "prepare": "xtrabackup --prepare",
            "restore": "xtrabackup --copy-back"}[scene]
@@ -536,109 +546,435 @@ def scene_backup(idx, p, T):
 
 
 # ---------------------------------------------------------------- scene B
-GRID_X, GRID_Y = 300, 150
-COLS, ROWS, CELL = 12, 6, 34
-TABLES = ["ibdata1", "undo", "mysql.ibd", "orders.ibd", "users.ibd",
-          "log.MYD"]
-# page LSN after copy: deterministic pseudo-random spread
-PAGE_LSN = [[START_LSN + ((r * 7 + k * 13) * 37) % (STOP_LSN - START_LSN)
-             for k in range(COLS)] for r in range(ROWS)]
-UNDO_CELLS = {(3, 4), (3, 9), (4, 2)}   # rows changed by unfinished trx
+# Pages that the captured redo touches: (file, page, LSN on disk, record LSNs)
+REC_LEN = 22
+PPAGES = [
+    ("orders.ibd", 3, 1100, [1012, 1088, 1240]),
+    ("orders.ibd", 5, 1030, [1046, 1150]),
+    ("users.ibd", 2, 1010, [1120, 1305]),
+    ("users.ibd", 4, 1200, [1060]),
+    ("ibdata1", 1, 1005, [1090, 1210]),
+    ("undo_001", 4, 1040, [1180, 1290]),
+]
+PFILES = ["ibdata1", "undo_001", "orders.ibd", "users.ibd"]
+PCOLS = 6
+# Unchanged pages: some LSN at or before the copy (not touched by redo)
+DISK_LSN = {(f, c): START_LSN - 200 + ((i * 5 + c * 11) * 29) % 300
+            for i, f in enumerate(PFILES) for c in range(PCOLS)}
+for f, c, l, _ in PPAGES:
+    DISK_LSN[(f, c)] = l
+# Pages the rollback changes (trx, page)
+RB_PAGES = [("orders.ibd", 3), ("users.ibd", 2)]
+TRX_ROWS = [("trx 5121", "ACTIVE", "roll back"),
+            ("trx 5123", "ACTIVE", "roll back"),
+            ("trx 5130", "PREPARED (XA)", "keep")]
+
+
+def applied(page_lsn, recs):
+    """Recovery rule: apply a record only if its start LSN >= page LSN
+    (log0recv.cc:3068); the page LSN becomes the record's end LSN."""
+    out, new = [], page_lsn
+    for r in recs:
+        ok = r >= page_lsn
+        out.append(ok)
+        if ok:
+            new = r + REC_LEN
+    return out, new
+
+
+PL_X, PL_W = 16, 210
+PM_X, PM_W = 250, 400
+PR_X, PR_W = 676, 308
+P_BL = (PL_X + PL_W + PM_X) / 2
+P_BR = (PM_X + PM_W + PR_X) / 2
+P_TX0, P_TX1 = PM_X + 16, PM_X + PM_W - 16
+
+PLANES = {
+    "main": (138, "Main thread", MAIN),
+    "r1": (200, "Read I/O #1", DATA),
+    "r2": (246, "Read I/O #2", DATA),
+    "r3": (292, "Read I/O #3", DATA),
+    "clean": (352, "Page cleaner", TARGET),
+    "rb": (410, "Rollback thread", LOCK),
+    "logw": (464, "Redo log writer", REDO),
+}
+
+
+def sq_pos(f, col):
+    """Top-left of a page square in the left panel."""
+    r = PFILES.index(f)
+    return PL_X + 14 + col * 30, 222 + r * 50
+
+
+def frame_pos(i):
+    return PR_X + 10 + (i % 3) * 98, 346 + (i // 3) * 74
+
+
+def hash_y(i):
+    return 152 + i * 24
+
+
+def route(src, lane_y, dst, rev=False):
+    """Wire: left object -> left bus -> lane track -> right bus -> right object.
+    rev=True runs the same wire right to left."""
+    ty = lane_y + TRACK_DY
+    if not rev:
+        return [src, (P_BL, src[1]), (P_BL, ty), (P_TX1, ty), (P_BR, ty),
+                (P_BR, dst[1]), dst]
+    return [src, (P_BR, src[1]), (P_BR, ty), (P_TX0, ty), (P_BL, ty),
+            (P_BL, dst[1]), dst]
+
+
+def prep_state(k, p):
+    """Derived state of the prepare animation for step k (0-based)."""
+    s = {}
+    # hash fill 0..1 during step 1
+    s["hash"] = 0.0 if k < 1 else (ease(p / 0.9) if k == 1 else 1.0)
+    if k >= 4 and not (k == 4 and p < 0.55):
+        s["hash"] = 0.0
+    s["frames"] = 0.0 if k < 2 else (ease(p / 0.8) if k == 2 else 1.0)
+    if k >= 4 and not (k == 4 and p < 0.55):
+        s["frames"] = 0.0
+    if k >= 5:
+        s["frames"] = 1.0       # pages read again for rollback
+    s["apply"] = 0.0 if k < 3 else (ease(p / 0.85) if k == 3 else 1.0)
+    s["flushed"] = k > 4 or (k == 4 and p > 0.5)
+    s["rb"] = 0.0 if k < 6 else (ease(p / 0.8) if k == 6 else 1.0)
+    s["rbflushed"] = k == 7 and p > 0.5
+    return s
+
+
+def page_lsn_now(f, c, s, k):
+    l = DISK_LSN[(f, c)]
+    for (pf, pc, pl, recs) in PPAGES:
+        if (pf, pc) == (f, c) and s["flushed"]:
+            l = applied(pl, recs)[1]
+    if (f, c) in RB_PAGES and s["rbflushed"]:
+        l = STOP_LSN + 40
+    return l
+
+
+def prep_colour(v):
+    lo = START_LSN - 200
+    f = max(0.0, min(1.0, (v - lo) / (STOP_LSN + 40 - lo)))
+    return mix((255, 236, 210), REDO, 0.12 + 0.80 * f)
+
+
+def scene_prepare(idx, p, T):
+    c = Canvas(W, H, BG)
+    k = idx - PREP0
+    s = prep_state(k, p)
+    # ------------------------------------------------ left: backup files
+    panel(c, PL_X, TOP, PL_W, BOT - TOP, "Backup directory", TARGET)
+    x = PL_X + 12
+    name = "xtrabackup_logfile" if k == 0 and p < 0.4 else \
+        "#innodb_redo/#ib_redo0"
+    file_chip(c, x, 130, name, REDO, w=PL_W - 24, size=11)
+    if k >= 5:
+        a = 1.0 if k > 5 else ease(p * 4)
+        file_chip(c, x, 158, "#innodb_redo/ (new files)", REDO, w=PL_W - 24,
+                  alpha=a, size=11)
+    # scan cursor on the redo chip
+    if k == 1:
+        cx = x + (PL_W - 24) * ease(p / 0.9)
+        c.line([(cx, 120), (cx, 140)], REDO, 3)
+    c.text(x, 196, "pages  (colour = page LSN)", 12, INK, True, anchor="lm")
+    for f in PFILES:
+        sx0, sy0 = sq_pos(f, 0)
+        c.text(x, sy0 - 9, f, 11, MUTED, mono=True, anchor="lm")
+        for col in range(PCOLS):
+            sx, sy = sq_pos(f, col)
+            v = page_lsn_now(f, col, s, k)
+            hit = any((pf, pc) == (f, col) for pf, pc, _, _ in PPAGES)
+            c.rect(sx, sy, 24, 24, fill=prep_colour(v), r=4,
+                   outline=INK if hit and k in (2, 4) else None, width=2)
+    # legend
+    ly = 430
+    for i in range(16):
+        c.rect(x + i * 11, ly, 11, 10,
+               fill=prep_colour(START_LSN - 200 + i / 15 * 570))
+    c.text(x, ly + 20, "older", 10, MUTED, anchor="lm")
+    c.text(x + 176, ly + 20, "newer", 10, MUTED, anchor="rm")
+    c.text(x, ly + 44, "before this: incremental .delta", 10, MUTED,
+           anchor="lm")
+    c.text(x, ly + 58, "and REDUCED-lock .new/.ren/.del", 10, MUTED,
+           anchor="lm")
+
+    # ------------------------------------------------ middle: threads
+    panel(c, PM_X, TOP, PM_W, BOT - TOP, "xtrabackup --prepare  (InnoDB inside)",
+          REDO)
+    active = {"main": True}
+    active["r1"] = active["r2"] = active["r3"] = k in (2, 3) or \
+        (k == 6 and p < 0.3)
+    active["clean"] = k == 4 or k == 7
+    active["rb"] = k == 6
+    active["logw"] = k == 6 or (k == 7 and p < 0.5)
+    for key, (y, label, col) in PLANES.items():
+        a = 1.0 if active.get(key) else 0.3
+        c.rect(PM_X + 8, y - 21, PM_W - 16, 42,
+               fill=mix(BG, tint(col, 0.9), a), r=8)
+        c.circle(PM_X + 22, y - 9, 5, fill=mix(LINE, col, a))
+        c.text(PM_X + 34, y - 9, label, 13, mix(LINE, INK, a), a > 0.9,
+               anchor="lm")
+        if key != "main":
+            c.line([(P_TX0, y + TRACK_DY), (P_TX1, y + TRACK_DY)],
+                   mix(BG, col, 0.25 * a + 0.05), 2)
+    c.text(P_TX1, PLANES["r3"][0] + 31, "--innodb-read-io-threads (3 shown)",
+           10, mix(LINE, DATA, 1.0 if active["r1"] else 0.4), mono=True,
+           anchor="rm")
+
+    # ------------------------------------------------ right: memory
+    panel(c, PR_X, TOP, PR_W, BOT - TOP, "Memory  (--use-memory)", MAIN)
+    rx = PR_X + 12
+    if k < 5:
+        c.text(rx, 132, "Redo hash table: (space, page) → records", 12,
+               INK, True, anchor="lm")
+        n_show = int(round(s["hash"] * len(PPAGES) * 1.0 + 0.49)) \
+            if s["hash"] < 1 else len(PPAGES)
+        if s["hash"] == 0:
+            n_show = 0
+        for i, (f, pg, pl, recs) in enumerate(PPAGES):
+            y = hash_y(i)
+            if i < n_show:
+                c.text(rx, y, "%s p%d" % (f.split(".")[0], pg), 11, INK,
+                       mono=True, anchor="lm")
+                xx = rx + 92
+                oks = applied(pl, recs)[0]
+                for j, r in enumerate(recs):
+                    st = None
+                    if s["apply"] > 0:
+                        st = oks[j] if s["apply"] * 1.2 > (i + 1) / len(PPAGES) \
+                            else None
+                    fill = tint(REDO, 0.75)
+                    if st is True:
+                        fill = tint(DATA, 0.6)
+                    elif st is False:
+                        fill = tint(SINK, 0.75)
+                    c.rect(xx, y - 9, 44, 18, fill=fill, r=4)
+                    c.text(xx + 22, y, str(r), 11, INK if st is not False
+                           else MUTED, mono=True, anchor="mm")
+                    if st is False:
+                        c.line([(xx + 4, y), (xx + 40, y)], MUTED, 1)
+                    xx += 48
+            else:
+                c.rect(rx, y - 9, PR_W - 24, 18, outline=LINE, r=4, width=1)
+        # memory meter
+        my = 300
+        c.text(rx, my - 6, "hash memory", 11, MUTED, anchor="lm")
+        c.rect(rx + 86, my - 12, 170, 12, fill=tint(MAIN, 0.85), r=6)
+        c.rect(rx + 86, my - 12, max(6, 170 * s["hash"]), 12,
+               fill=MAIN if s["hash"] < 0.99 else LOCK, r=6)
+        c.text(rx + 262, my - 6, "limit", 10, MUTED, anchor="lm")
+    else:
+        c.text(rx, 132, "Transactions (from undo headers)", 12, INK, True,
+               anchor="lm")
+        for i, (t, st, act) in enumerate(TRX_ROWS):
+            y = 160 + i * 30
+            a = ease((p - i * 0.15) * 4) if k == 5 else 1.0
+            done = act == "roll back" and (k > 6 or (k == 6 and s["rb"] >
+                                                     0.5 + i * 0.2))
+            col = SINK if done else (LOCK if act == "roll back" else MAIN)
+            c.rect(rx, y - 12, PR_W - 24, 24, fill=mix(BG, tint(col, 0.85), a),
+                   r=6)
+            c.text(rx + 8, y, t, 11, mix(BG, INK, a), mono=True, anchor="lm")
+            c.text(rx + 84, y, st, 11, mix(BG, INK, a), True, anchor="lm")
+            c.text(rx + PR_W - 32, y, "rolled back" if done else act, 11,
+                   mix(BG, col, a), True, anchor="rm")
+        c.text(rx, 262, "XA PREPARED stays prepared unless", 10, MUTED,
+               anchor="lm")
+        c.text(rx, 276, "--rollback-prepared-trx", 10, MUTED, mono=True,
+               anchor="lm")
+    # buffer pool frames
+    c.text(rx, 326, "Buffer pool", 12, INK, True, anchor="lm")
+    for i, (f, pg, pl, recs) in enumerate(PPAGES):
+        fx, fy = frame_pos(i)
+        a = min(1.0, max(0.0, s["frames"] * len(PPAGES) - i))
+        show_rb = k >= 5 and (f, pg) in RB_PAGES
+        if k >= 5 and not show_rb:
+            a = 0.0
+        if a <= 0:
+            c.rect(fx, fy, 92, 64, outline=LINE, r=6, width=1)
+            continue
+        oks, new = applied(pl, recs)
+        lsn = pl
+        dirty = False
+        if s["apply"] * 1.2 > (i + 1) / len(PPAGES) and k < 5:
+            lsn, dirty = new, new != pl
+        if k == 4 and p > 0.5:
+            dirty = False
+        if k >= 5:
+            lsn = new
+            if s["rb"] > 0.4:
+                lsn, dirty = STOP_LSN + 40, not s["rbflushed"]
+        c.rect(fx, fy, 92, 64, fill=mix(BG, prep_colour(lsn), a),
+               outline=mix(BG, LOCK if dirty else LINE, a), r=6,
+               width=2 if dirty else 1)
+        c.text(fx + 6, fy + 13, "%s p%d" % (f.split(".")[0], pg), 11,
+               mix(BG, INK, a), True, anchor="lm")
+        c.text(fx + 6, fy + 33, "page LSN", 10, mix(BG, INK, a * 0.7),
+               anchor="lm")
+        c.text(fx + 6, fy + 49, str(int(lsn)), 12, mix(BG, INK, a), True,
+               mono=True, anchor="lm")
+        if dirty:
+            c.text(fx + 86, fy + 49, "dirty", 10, LOCK, True, anchor="rm")
+
+    # ------------------------------------------------ flows per step
+    my = PLANES["main"][0]
+    tg = P_BR
+
+    def say(txt, color=MAIN, a=1.0):
+        c.text(PM_X + 172, my - 9, txt, 11, mix(BG, color, a), True,
+               anchor="lm")
+
+    if k == 0:
+        say("srv_start(): crash recovery", MAIN, ease(p * 4))
+        bubble(c, PM_X + 34, my + 72, [
+            "xtrabackup_logfile becomes the redo log.",
+            "Recover from checkpoint %d" % START_LSN,
+            "up to last_lsn %d." % STOP_LSN,
+            "Buffer pool size = --use-memory."],
+            REDO, ease((p - 0.2) * 4), size=12, mono=False)
+    elif k == 1:
+        say("read 64 KB → parse → add to hash")
+        path = route((PL_X + PL_W, 130), my, (PR_X + 8, hash_y(
+            min(5, int(s["hash"] * 6)))))
+        track(c, path, REDO)
+        tokens(c, path, T, REDO, n=6, speed=0.25)
+    elif k == 2:
+        say("hash full: post async page reads", MAIN)
+        for j, (f, pg, pl, recs) in enumerate(PPAGES):
+            lane = ("r1", "r2", "r3")[j % 3]
+            a0 = j / len(PPAGES) * 0.8
+            if a0 <= p <= a0 + 0.35:
+                sx, sy = sq_pos(f, pg)
+                fx, fy = frame_pos(j)
+                path = route((PL_X + PL_W, sy + 12), PLANES[lane][0],
+                             (PR_X + 8, fy + 32))
+                track(c, path, DATA)
+                tokens(c, path, T, DATA, n=4, speed=0.4, phase=j / 6)
+                c.text(PM_X + 172, PLANES[lane][0] - 9,
+                       "read %s p%d" % (f.split(".")[0], pg), 11, DATA, True,
+                       anchor="lm")
+        c.text(P_TX0, PLANES["clean"][0] + 32, "", 10, MUTED)
+    elif k == 3:
+        say("waits for the batch …", MUTED)
+        for j, lane in enumerate(("r1", "r2", "r3")):
+            c.text(PM_X + 172, PLANES[lane][0] - 9,
+                   "apply redo on read completion", 11, DATA, True,
+                   anchor="lm")
+        f, pg, pl, recs = PPAGES[0]
+        oks, new = applied(pl, recs)
+        lines = ["orders p3: page LSN on disk = %d" % pl]
+        for r, ok in zip(recs, oks):
+            lines.append("record %d %s %d  → %s" % (
+                r, "≥" if ok else "<", pl, "apply" if ok else
+                "skip (already on page)"))
+        lines.append("new page LSN = record end = %d" % new)
+        bubble(c, PM_X + 18, PLANES["r3"][0] + 76, lines, DATA,
+               ease((p - 0.1) * 4), size=11)
+    elif k == 4:
+        if p < 0.5:
+            say("flush the batch, then empty the hash")
+            for j, (f, pg, pl, recs) in enumerate(PPAGES):
+                fx, fy = frame_pos(j)
+                sx, sy = sq_pos(f, pg)
+                path = route((PR_X + 8, fy + 32), PLANES["clean"][0],
+                             (PL_X + PL_W, sy + 12), rev=True)
+                if j == int(p * 12) % 6:
+                    track(c, path, TARGET)
+                tokens(c, path, T, TARGET, n=2, speed=0.5, phase=j / 6)
+        else:
+            say("scan continues → next batch … until last_lsn")
+            bubble(c, PM_X + 34, PLANES["r1"][0] + 40, [
+                "Big redo = many batches:",
+                "scan → hash full → read → apply → flush",
+                "Stops at last_lsn %d." % STOP_LSN,
+                "--apply-redo-only stops HERE (no rollback)."],
+                REDO, ease((p - 0.5) * 5), size=12, mono=False)
+    elif k == 5:
+        say("InnoDB starts normally")
+        steps = ["create new redo files  (#innodb_redo)",
+                 "read undo segment headers → trx list",
+                 "load table definitions from SDI (mysql.ibd)"]
+        lines = [s_ for i, s_ in enumerate(steps) if p > 0.1 + i * 0.25]
+        if lines:
+            bubble(c, PM_X + 34, PLANES["r2"][0], lines, MAIN, 1.0, size=12,
+                   mono=False)
+        if 0.35 < p < 0.75:
+            sx, sy = sq_pos("undo_001", 2)
+            path = route((PL_X + PL_W, sy + 12), my, (PR_X + 8, 160))
+            track(c, path, MAIN)
+            tokens(c, path, T, MAIN, n=4, speed=0.45)
+    elif k == 6:
+        say("waits for the rollback thread …", MUTED)
+        c.text(PM_X + 172, PLANES["rb"][0] - 9, "undo record → reverse change",
+               11, LOCK, True, anchor="lm")
+        sx, sy = sq_pos("undo_001", 4)
+        fx, fy = frame_pos(0)
+        path = route((PL_X + PL_W, sy + 12), PLANES["rb"][0],
+                     (PR_X + 8, fy + 32))
+        track(c, path, LOCK)
+        tokens(c, path, T, LOCK, n=4, speed=0.35)
+        c.text(PM_X + 172, PLANES["logw"][0] - 9, "rollback writes NEW redo",
+               11, REDO, True, anchor="lm")
+        fx2, fy2 = frame_pos(2)
+        path = route((PR_X + 8, fy2 + 32), PLANES["logw"][0],
+                     (PL_X + PL_W, 158), rev=True)
+        track(c, path, REDO)
+        tokens(c, path, T, REDO, n=4, speed=0.35, phase=0.5)
+    elif k == 7:
+        say("shutdown: flush pages, checkpoint, exit")
+        if p < 0.5:
+            for j, (f, pg) in enumerate(RB_PAGES):
+                i = [(a, b) for a, b, _, _ in PPAGES].index((f, pg))
+                fx, fy = frame_pos(i)
+                sx, sy = sq_pos(f, pg)
+                path = route((PR_X + 8, fy + 32), PLANES["clean"][0],
+                             (PL_X + PL_W, sy + 12), rev=True)
+                track(c, path, TARGET)
+                tokens(c, path, T, TARGET, n=3, speed=0.5, phase=j / 2)
+        else:
+            bubble(c, PM_X + 34, PLANES["r2"][0], [
+                "xtrabackup_checkpoints:",
+                "  backup_type = full-prepared",
+                "Every page is consistent at %d," % STOP_LSN,
+                "with no unfinished transactions."],
+                DATA, ease((p - 0.5) * 5), size=12, mono=False)
+    prep_ruler(c, k, p)
+    header(c, idx, p)
+    return c
+
+
+def prep_ruler(c, k, p):
+    y = 548
+    x0, x1 = 250, 984
+    c.text(PL_X + 4, y - 14, "Redo scanned", 13, INK, True, anchor="lm")
+    c.text(PL_X + 4, y + 4, "(illustrative values)", 11, MUTED, anchor="lm")
+    lo, hi = START_LSN - 10, STOP_LSN + 60
+
+    def X(v):
+        return x0 + (v - lo) / (hi - lo) * (x1 - x0)
+
+    c.rect(x0, y - 6, x1 - x0, 12, fill=tint(REDO, 0.9), r=6)
+    v = START_LSN if k < 1 else (lerp(START_LSN, STOP_LSN, ease(p / 0.9))
+                                 if k == 1 else STOP_LSN)
+    c.rect(X(START_LSN), y - 6, X(v) - X(START_LSN), 12, fill=REDO, r=6)
+    c.line([(X(START_LSN), y - 16), (X(START_LSN), y + 8)], INK, 2)
+    c.text(X(START_LSN) + 4, y - 22, "checkpoint %d" % START_LSN, 11, INK,
+           anchor="lm")
+    c.line([(X(STOP_LSN), y - 16), (X(STOP_LSN), y + 8)], LOCK, 2)
+    c.text(X(STOP_LSN) - 4, y - 22, "last_lsn %d" % STOP_LSN, 11, LOCK, True,
+           anchor="rm")
+    if k >= 6:
+        c.rect(X(STOP_LSN), y - 6, X(STOP_LSN + 40) - X(STOP_LSN), 12,
+               fill=tint(LOCK, 0.4), r=6)
+        c.text(X(STOP_LSN + 40) + 4, y + 20, "new redo (rollback)", 11, LOCK,
+               anchor="rm")
 
 
 def lsn_colour(v):
     f = (v - START_LSN) / (STOP_LSN - START_LSN)
     return mix((255, 236, 210), REDO, 0.15 + 0.75 * f)
-
-
-def scene_prepare(idx, p, T):
-    c = Canvas(W, H, BG)
-    k = idx - 7
-    panel(c, 16, TOP, 250, BOT - TOP, "Backup directory", TARGET)
-    files = ["xtrabackup_logfile", "xtrabackup_checkpoints", "ibdata1",
-             "undo_001  undo_002", "mysql.ibd", "db1/orders.ibd",
-             "db1/users.ibd", "db1/log.MYD .MYI"]
-    for i, f in enumerate(files):
-        col = REDO if i == 0 else (MAIN if i == 1 else DATA)
-        name = f
-        if i == 0 and k >= 0:
-            name = "#innodb_redo/#ib_redo0" if k < 3 else "#innodb_redo/*"
-        file_chip(c, 28, TOP + 54 + i * 28, name, col, w=226)
-    c.text(28, TOP + 54 + 8 * 28 + 8, "incremental: .delta pages", 11, MUTED,
-           anchor="lm")
-    c.text(28, TOP + 54 + 8 * 28 + 24, "are merged in first", 11, MUTED,
-           anchor="lm")
-    c.text(28, TOP + 54 + 8 * 28 + 48, "--lock-ddl=REDUCED: .new .ren", 11,
-           MUTED, anchor="lm")
-    c.text(28, TOP + 54 + 8 * 28 + 64, ".del files are applied first", 11,
-           MUTED, anchor="lm")
-
-    panel(c, 284, TOP, 700, BOT - TOP,
-          "Embedded InnoDB recovery  (pages coloured by page LSN)", REDO)
-    # grid
-    roll = ease((p - 0.05) / 0.85) if k == 1 else (1.0 if k > 1 else 0.0)
-    for r in range(ROWS):
-        c.text(GRID_X + COLS * (CELL + 4) + 12, GRID_Y + r * (CELL + 6) +
-               CELL / 2, TABLES[r], 12, INK, mono=True, anchor="lm")
-        for col in range(COLS):
-            x = GRID_X + col * (CELL + 4)
-            y = GRID_Y + r * (CELL + 6)
-            v = PAGE_LSN[r][col]
-            sweep = (col + r * 0.5) / (COLS + ROWS * 0.5)
-            here = 1.0 if roll >= 1 else ease((roll - sweep * 0.8) * 5)
-            fill = mix(lsn_colour(v), lsn_colour(STOP_LSN), here)
-            c.rect(x, y, CELL, CELL, fill=fill, r=5)
-            undo = (r, col) in UNDO_CELLS
-            if undo and k >= 1 and not (k >= 2 and p > 0.55) and k < 3:
-                if k == 1 and here < 0.5:
-                    continue
-                c.rect(x + 3, y + 3, CELL - 6, CELL - 6, outline=LOCK, r=4,
-                       width=2)
-                c.text(x + CELL / 2, y + CELL / 2, "trx", 10, LOCK, True,
-                       anchor="mm")
-    gy = GRID_Y + ROWS * (CELL + 6) + 16
-    # legend
-    c.rect(GRID_X, gy, 160, 12, fill=lsn_colour(START_LSN), r=4)
-    for i in range(16):
-        c.rect(GRID_X + i * 10, gy, 10, 12,
-               fill=lsn_colour(START_LSN + i / 15 * (STOP_LSN - START_LSN)))
-    c.text(GRID_X, gy + 24, "older page", 11, MUTED, anchor="lm")
-    c.text(GRID_X + 160, gy + 24, "page LSN = %d" % STOP_LSN, 11, MUTED,
-           anchor="rm")
-
-    msg_y = gy + 62
-    if k == 0:
-        a = ease(p * 4)
-        bubble(c, GRID_X, msg_y, [
-            "Pages were copied at different moments, so their LSNs differ.",
-            "xtrabackup_logfile is used as the redo log of this InnoDB."],
-            REDO, a, size=12, mono=False)
-        path = [(254, TOP + 54), (GRID_X - 14, TOP + 54),
-                (GRID_X - 14, GRID_Y + ROWS * (CELL + 6))]
-        track(c, path, REDO, a)
-    elif k == 1:
-        path = [(254, TOP + 54), (GRID_X - 14, TOP + 54),
-                (GRID_X - 14, GRID_Y + ROWS * (CELL + 6))]
-        track(c, path, REDO)
-        if p < 0.9:
-            tokens(c, path, T, REDO, n=5, speed=0.6)
-        bubble(c, GRID_X, msg_y, [
-            "Redo records from checkpoint %d up to last_lsn %d" % (
-                START_LSN, STOP_LSN),
-            "are applied to every page that is older than the record."],
-            REDO, ease(p * 4), size=12, mono=False)
-    elif k == 2:
-        bubble(c, GRID_X, msg_y, [
-            "Undo logs reverse changes of transactions not committed at",
-            "last_lsn.  XA PREPARED stay prepared (--rollback-prepared-trx)."],
-            LOCK, ease(p * 4), size=12, mono=False)
-    elif k == 3:
-        bubble(c, GRID_X, msg_y, [
-            "xtrabackup_checkpoints:  backup_type = full-prepared",
-            "The backup is consistent at LSN %d: ready to restore." % STOP_LSN],
-            DATA, ease(p * 4), size=12, mono=False)
-    header(c, idx, p)
-    return c
 
 
 # ---------------------------------------------------------------- scene C
@@ -743,39 +1079,55 @@ def build_palette():
     return p
 
 
+def make_gif(path, idxs, fps, hold):
+    frames, durs = [], []
+    for idx in idxs:
+        sec = STEPS[idx][3]
+        n = max(2, int(round(sec * fps)))
+        for f in range(n):
+            p = f / (n - 1)
+            frames.append(render(idx, p, STARTS[idx] + p * sec))
+            durs.append(int(1000 / fps))
+        durs[-1] += int(hold * 1000)
+    pal = build_palette()
+    q = [fr.quantize(palette=pal, dither=Image.Dither.NONE) for fr in frames]
+    q[0].save(path, save_all=True, append_images=q[1:], duration=durs,
+              loop=0, optimize=True, disposal=1)
+    print("%-40s steps=%2d  %5.1f s  %5.0f KB" % (
+        os.path.basename(path), len(idxs), sum(durs) / 1000,
+        os.path.getsize(path) / 1024))
+    return frames
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fps", type=float, default=8)
-    ap.add_argument("--out", default=os.path.join(HERE,
-                                                  "xtrabackup-how-it-works.gif"))
-    ap.add_argument("--still", default=os.path.join(HERE,
-                                                    "xtrabackup-backup-final.png"))
+    ap.add_argument("--hold", type=float, default=2.0,
+                    help="seconds each step is held at its end")
+    ap.add_argument("--only", choices=["all", "backup", "prepare", "restore"],
+                    help="write just one GIF")
     args = ap.parse_args()
 
-    frames, durs = [], []
-    hold = 1.2  # seconds held still at the end of each step
-    for idx, (_, _, _, sec) in enumerate(STEPS):
-        n = max(2, int(round((sec) * args.fps)))
-        for f in range(n):
-            p = f / (n - 1)
-            T = STARTS[idx] + p * sec
-            frames.append(render(idx, p, T))
-            durs.append(int(1000 / args.fps))
-        durs[-1] += int(hold * 1000)
-
-    # Stills: end of backup (step 7) and the very last frame.
-    render(6, 1.0, STARTS[6] + STEPS[6][3]).save(args.still)
-    frames[-1].save(os.path.join(HERE, "xtrabackup-final-frame.png"))
-
-    # One fixed palette built from the actor colours: every actor keeps its
-    # exact hue in every frame, and anti-aliased edges map to its ramps.
-    pal = build_palette()
-    q = [fr.quantize(palette=pal, dither=Image.Dither.NONE) for fr in frames]
-    q[0].save(args.out, save_all=True, append_images=q[1:], duration=durs,
-              loop=0, optimize=True, disposal=1)
-    print("frames=%d  seconds=%.1f  size=%.0f KB  -> %s" % (
-        len(frames), sum(durs) / 1000, os.path.getsize(args.out) / 1024,
-        args.out))
+    phases = {
+        "backup": list(range(0, PREP0)),
+        "prepare": list(range(PREP0, REST0)),
+        "restore": list(range(REST0, N_STEPS)),
+        "all": list(range(N_STEPS)),
+    }
+    names = {"all": "xtrabackup-how-it-works.gif",
+             "backup": "xtrabackup-backup.gif",
+             "prepare": "xtrabackup-prepare.gif",
+             "restore": "xtrabackup-copy-back.gif"}
+    which = [args.only] if args.only else ["backup", "prepare", "restore",
+                                           "all"]
+    for ph in which:
+        make_gif(os.path.join(HERE, names[ph]), phases[ph], args.fps,
+                 args.hold)
+    # Stills: last frame of each phase
+    for ph, idx in (("backup", PREP0 - 1), ("prepare", REST0 - 1),
+                    ("copy-back", N_STEPS - 1)):
+        render(idx, 1.0, STARTS[idx] + STEPS[idx][3]).save(
+            os.path.join(HERE, "still-%s.png" % ph))
 
 
 if __name__ == "__main__":

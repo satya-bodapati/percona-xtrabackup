@@ -58,3 +58,27 @@ Note: xtrabackup_checkpoints is streamed (xb:4971) BEFORE backup_finish unlocks;
 | C1 | datadir must be empty unless `--force-non-empty-directories` | bc:2295-2296 |
 | C2 | Order: undo -> #innodb_redo dir -> ibdata -> binlog -> rest with `--parallel` threads | bc:2408-2533 |
 | C3 | Compressed / encrypted files skipped: run `--decompress` / `--decrypt` first | bc:2142-2165 |
+
+## Prepare, in detail (draft 2 of the prepare scene)
+
+Paths relative to `storage/innobase/`.
+
+| # | Fact | Where |
+|---|------|-------|
+| R1 | Scan loop: read RECV_SCAN_SIZE (4 pages = 64 KB) of redo, parse | log/log0recv.cc:4175-4196, include/log0recv.h:733 |
+| R2 | Records go to a hash: space -> page -> list of records | log/log0recv.cc:2734-2800 (recv_add_to_hash_table) |
+| R3 | Hash memory limit = buffer pool pages minus frames kept free | log/log0recv.cc:4140-4148 |
+| R4 | Hash over limit -> apply batch | log/log0recv.cc:3980-3981 |
+| R5 | Batch: for each page, if in buffer pool apply now, else async read of a 32-page area | log/log0recv.cc:1126-1183, 1083-1121 |
+| R6 | Read I/O thread applies the records when the read completes | buf/buf0buf.cc:5903-5906 |
+| R7 | Apply only if record start_lsn >= page LSN | log/log0recv.cc:3068 |
+| R8 | Page LSN := record end LSN, page goes on the flush list | log/log0recv.cc:3127-3129 |
+| R9 | End of batch: wait for all pages, flush list via page cleaner, invalidate buffer pool, empty hash | log/log0recv.cc:1336-1370, buf/buf0flu.cc:3155-3165 |
+| R10 | Final batch after scan ends | srv/srv0start.cc:2167 |
+| R11 | PXB recreates redo files (the copied one is full); used by rollback | srv/srv0start.cc:2287-2293 |
+| R12 | trx_sys init reads undo segment headers -> recovered trx list | srv/srv0start.cc:2336, trx/trx0sys.cc:477-559, trx/trx0trx.cc:1096 |
+| R13 | Table definitions from SDI in mysql.ibd (needed by rollback) | xtrabackup/src/xtrabackup.cc:2848-2864 |
+| R14 | Rollback thread started, prepare waits for it | srv/srv0start.cc:2632-2637, xtrabackup/src/xtrabackup.cc:2867-2870 |
+| R15 | Rollback skips PREPARED trx | trx/trx0roll.cc:712-716, trx/trx0trx.cc:855-866 |
+| R16 | Shutdown: innodb_end, innodb_fast_shutdown=1 (0 with --export) | xtrabackup/src/xtrabackup.cc:2882-2887, 348, 7626, 7774 |
+| R17 | Read I/O threads: --innodb-read-io-threads default 4 | xtrabackup/src/xtrabackup.cc:321, 1713 |
