@@ -4,6 +4,8 @@ Light background. 1000x600. Colour per actor:
 server = indigo, main thread = purple, redo threads = orange, data copy threads = teal,
 datasinks = grey, backup target = blue, backup lock = red.
 
+One GIF per phase: xtrabackup-backup.gif, xtrabackup-prepare.gif, xtrabackup-copy-back.gif.
+
 ## Scene A: backup (`--lock-ddl=ON`, the default)
 
 Layout: left column MySQL server (SQL, redo log ring with moving write head, InnoDB files,

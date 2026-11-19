@@ -1118,8 +1118,8 @@ def main():
              "backup": "xtrabackup-backup.gif",
              "prepare": "xtrabackup-prepare.gif",
              "restore": "xtrabackup-copy-back.gif"}
-    which = [args.only] if args.only else ["backup", "prepare", "restore",
-                                           "all"]
+    # One GIF per phase (decided); "--only all" still builds the combined one.
+    which = [args.only] if args.only else ["backup", "prepare", "restore"]
     for ph in which:
         make_gif(os.path.join(HERE, names[ph]), phases[ph], args.fps,
                  args.hold)
