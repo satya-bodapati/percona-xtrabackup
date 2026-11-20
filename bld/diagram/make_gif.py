@@ -695,9 +695,9 @@ def scene_prepare(idx, p, T):
                fill=prep_colour(START_LSN - 200 + i / 15 * 570))
     c.text(x, ly + 20, "older", 10, MUTED, anchor="lm")
     c.text(x + 176, ly + 20, "newer", 10, MUTED, anchor="rm")
-    c.text(x, ly + 44, "before this: incremental .delta", 10, MUTED,
+    c.text(x, ly + 44, "Incremental and reduced-lock", 10, MUTED,
            anchor="lm")
-    c.text(x, ly + 58, "and REDUCED-lock .new/.ren/.del", 10, MUTED,
+    c.text(x, ly + 58, "prepare: see their own GIFs", 10, MUTED,
            anchor="lm")
 
     # ------------------------------------------------ middle: threads
@@ -1099,12 +1099,36 @@ def make_gif(path, idxs, fps, hold):
     return frames
 
 
+def make_gif_steps(path, steps, scene, fps, hold):
+    """Write one GIF from a step list (title, subtitle, seconds) and a
+    scene(idx, p, T) -> Canvas function (see scenes_more.py)."""
+    frames, durs, t0 = [], [], 0.0
+    for idx, (_, _, sec) in enumerate(steps):
+        n = max(2, int(round(sec * fps)))
+        for f in range(n):
+            p = f / (n - 1)
+            frames.append(scene(idx, p, t0 + p * sec).done())
+            durs.append(int(1000 / fps))
+        durs[-1] += int(hold * 1000)
+        t0 += sec
+    pal = build_palette()
+    q = [fr.quantize(palette=pal, dither=Image.Dither.NONE) for fr in frames]
+    q[0].save(path, save_all=True, append_images=q[1:], duration=durs,
+              loop=0, optimize=True, disposal=1)
+    print("%-44s steps=%2d  %5.1f s  %5.0f KB" % (
+        os.path.basename(path), len(steps), sum(durs) / 1000,
+        os.path.getsize(path) / 1024))
+    return frames
+
+
 def main():
+    import scenes_more
     ap = argparse.ArgumentParser()
     ap.add_argument("--fps", type=float, default=8)
     ap.add_argument("--hold", type=float, default=2.0,
                     help="seconds each step is held at its end")
-    ap.add_argument("--only", choices=["all", "backup", "prepare", "restore"],
+    ap.add_argument("--only", choices=["all", "backup", "prepare", "restore"]
+                    + list(scenes_more.SCENES),
                     help="write just one GIF")
     args = ap.parse_args()
 
@@ -1119,15 +1143,24 @@ def main():
              "prepare": "xtrabackup-prepare.gif",
              "restore": "xtrabackup-copy-back.gif"}
     # One GIF per phase (decided); "--only all" still builds the combined one.
-    which = [args.only] if args.only else ["backup", "prepare", "restore"]
+    which = [args.only] if args.only else \
+        ["backup", "prepare", "restore"] + list(scenes_more.SCENES)
     for ph in which:
+        if ph in scenes_more.SCENES:
+            steps, scene, out = scenes_more.SCENES[ph]
+            make_gif_steps(os.path.join(HERE, out), steps, scene, args.fps,
+                           args.hold)
+            # still: last frame of the last step
+            scene(len(steps) - 1, 1.0, 0.0).done().save(
+                os.path.join(HERE, "still-%s.png" % ph))
+            continue
         make_gif(os.path.join(HERE, names[ph]), phases[ph], args.fps,
                  args.hold)
-    # Stills: last frame of each phase
-    for ph, idx in (("backup", PREP0 - 1), ("prepare", REST0 - 1),
-                    ("copy-back", N_STEPS - 1)):
-        render(idx, 1.0, STARTS[idx] + STEPS[idx][3]).save(
-            os.path.join(HERE, "still-%s.png" % ph))
+        last = {"backup": PREP0 - 1, "prepare": REST0 - 1,
+                "restore": N_STEPS - 1, "all": N_STEPS - 1}[ph]
+        still = {"restore": "copy-back"}.get(ph, ph)
+        render(last, 1.0, STARTS[last] + STEPS[last][3]).save(
+            os.path.join(HERE, "still-%s.png" % still))
 
 
 if __name__ == "__main__":

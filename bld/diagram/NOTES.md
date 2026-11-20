@@ -82,3 +82,83 @@ Paths relative to `storage/innobase/`.
 | R15 | Rollback skips PREPARED trx | trx/trx0roll.cc:712-716, trx/trx0trx.cc:855-866 |
 | R16 | Shutdown: innodb_end, innodb_fast_shutdown=1 (0 with --export) | xtrabackup/src/xtrabackup.cc:2882-2887, 348, 7626, 7774 |
 | R17 | Read I/O threads: --innodb-read-io-threads default 4 | xtrabackup/src/xtrabackup.cc:321, 1713 |
+
+## Incremental backup
+
+Paths relative to `storage/innobase/xtrabackup/src/`.
+
+| # | Fact | Where |
+|---|------|-------|
+| I1 | `--incremental-basedir`: from_lsn = base backup's `to_lsn` from its xtrabackup_checkpoints; or `--incremental-lsn=N` | xb:8737, xb:8745-8757 |
+| I2 | Lock, redo copy, non-InnoDB files, binlog, log_status: same as a full backup | xb:4800-4980 |
+| I3 | Data threads read every page; write filter keeps a page only if FIL_PAGE_LSN >= from_lsn | write_filt.cc:121-129 |
+| I4 | mysql.ibd uses the base backup's from_lsn instead (logical dynamic-metadata redo) | write_filt.cc:113-126 |
+| I5 | Output `<name>.delta` + `<name>.meta`; .meta holds page_size, zip_size, space_id, space_flags | write_filt.cc:86-104 |
+| I6 | .delta = blocks; first page of each block is a header: magic "xtra" + page numbers, ended by 0xFFFFFFFF; then the page images. Last block magic "XTRA" | write_filt.cc:103, 138, 172-179 |
+| I7 | `--page-tracking`: mysqlbackup component returns changed page IDs (`mysqlbackup_page_track_get_changed_pages(start, end)`); data threads read only those pages | xb:4826-4841, xb:3522-3523, changed_page_tracking.cc:205-212 |
+| I8 | Page tracking needs `INSTALL COMPONENT "file://component_mysqlbackup"` and tracking started by the earlier backup | changed_page_tracking.cc:181-185, xb:4827-4831 |
+| I9 | xtrabackup_checkpoints: backup_type = incremental, from_lsn = incremental LSN | xb:4963-4971 |
+
+## Incremental prepare
+
+| # | Fact | Where |
+|---|------|-------|
+| J1 | Applying an incremental needs the target in `log-applied` state (prepared with `--apply-redo-only`) | xb:7335-7352 |
+| J2 | Target to_lsn must equal incremental from_lsn, else error | xb:7356-7363 |
+| J3 | Deltas applied by `--parallel` threads | xb:7526, xb:6198-6202 |
+| J4 | Apply: read .meta, open/create matching space, read header page, write each page at its page number; stop at "XTRA" block | xb:5841-5990 (5926 meta, 5962-5965 magic) |
+| J5 | Tablespaces dropped between full and incremental: .ibd removed | xb:7535-7540, xb:6043 |
+| J6 | Then redo of the incremental: inc-dir `xtrabackup_logfile` -> `<inc>/#innodb_redo/#ib_redo0`, crash recovery as in a full prepare | xb:5123-5135, xb:7569 |
+| J7 | With `--apply-redo-only`: no rollback, backup_type = log-applied; without: rollback + full-prepared | xb:7795-7798, srv0start.cc:2632-2639 |
+| J8 | Target's to_lsn / last_lsn advanced to the incremental's | xb:7800-7803 |
+
+## Reduced lock (`--lock-ddl=REDUCED`), backup
+
+| # | Fact | Where |
+|---|------|-------|
+| L1 | No lock in xb_init (only ON locks there); DDL tracker created | xb:8109, xb:4642-4647 |
+| L2 | Each InnoDB file copied without lock is recorded (space id -> name) | xb:3615-3627, dt:91-106 |
+| L3 | Redo parsing during backup records DDL: create, rename, delete | fil0fil.cc:10740, 10864, 11127; dt:49-80 |
+| L4 | Bulk index build (MLOG_INDEX_LOAD) and encryption change (MLOG_WRITE_STRING) mark the table for recopy | log0recv.cc:1762, 1851; dt:76-80, 139-154 |
+| L5 | A file that fails to copy without the lock is recorded as corrupt | xb:3639, 3657; dt:127-137 |
+| L6 | After InnoDB copy: backup lock, `FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS`, log_status | bc:1484-1522 |
+| L7 | Non-InnoDB files copied, then wait until redo is parsed up to that LSN | bc:1525-1584 |
+| L8 | handle_ddl_operations: `.crpt` for corrupt, `<db>/<space_id>.del` for drops, `<db>/<space_id>.ren` (version + new name) for renames | dt:518-680, dt:405-422 |
+| L9 | New tables, recopy tables and corrupt tables copied again under lock as `<db>/<name>.ibd.new` by `--parallel` threads | dt:567-605, dt:750-780, dt:351-378 |
+| L10 | Then binlog flush, log_status, redo stop, unlock as with ON | bc:1599-1715 |
+
+## Reduced lock, prepare (before redo)
+
+| # | Fact | Where |
+|---|------|-------|
+| M1 | Order: .crpt, (incremental: .meta map), .del, .ren, .new | xb:7444-7514 |
+| M2 | .crpt: delete the bad copy (incremental: its .delta/.meta) | dt:1093-1135 |
+| M3 | .del: delete tablespace with that space id | dt:1146-1190 |
+| M4 | .ren: rename space id to the name inside the file (incremental: also its .delta/.meta) | dt:951-1090 |
+| M5 | .new: rename `x.ibd.new` to `x.ibd`, replacing the old copy (incremental: .new.meta/.new.delta too) | dt:1263-1279, xb:7495-7508 |
+| M6 | During recovery, redo create/rename/delete records are only parsed, not replayed, in REDUCED mode | log0recv.cc:1683-1716 |
+
+## Incremental backup with `--page-tracking`
+
+Paths relative to `storage/innobase/xtrabackup/src/`; cpt = changed_page_tracking.cc, rf = read_filt.cc.
+
+| # | Fact | Where |
+|---|------|-------|
+| T1 | Needs `component_mysqlbackup` installed, else error at start | xb:8082-8089, cpt:260-266 |
+| T2 | Every `--page-tracking` backup (full or incremental) calls `SELECT mysqlbackup_page_track_set(1)`: the server tracks changed pages from that LSN on | xb:4826-4831, cpt:334-351 |
+| T3 | Range asked = from_lsn (incremental LSN) .. this backup's start checkpoint LSN; same LSN -> nothing to read | cpt:46-60 |
+| T4 | Tracking must have started at or before from_lsn (`mysqlbackup_page_track_get_start_lsn`), else warning and fallback to full scan | cpt:194-202, xb:4840-4844 |
+| T5 | `SELECT mysqlbackup_page_track_get_changed_pages(from, to)`: server writes `#meb/<backupid>.idx` in the datadir; xtrabackup reads (space_id, page_no) pairs into a map | cpt:205-221, cpt:74-138, components/mysqlbackup/backup_comp_constants.h:38-49 |
+| T6 | `--incremental-force-scan` or a failed init: full scan instead | xb:4835-4844 |
+| T7 | Read filter: a tablespace with no changed page is not read at all; others read only the changed pages | rf:124-136, rf:229-240 |
+| T8 | Nearby changed pages merged into one read when the gap is small (`--page-tracking-merge-gap`, auto by default) | cpt:270-330, rf:150-160 |
+| T9 | Always full scan: mysql.ibd, and tables with an index build or encryption change after the checkpoint (found in the first redo scan) | rf:216-228, log0recv.cc:1807, 1847, redo_log.cc:1060 |
+| T10 | Write filter still applied: pages read are kept only if page LSN >= from_lsn | write_filt.cc:121-129 |
+| T11 | Changes after the start checkpoint are covered by the copied redo | cpt:46-49, rl:57-90 |
+| T12 | Not allowed together with `--lock-ddl=REDUCED` | xb:8672-8676 |
+
+## Prepare knows the lock mode
+
+| # | Fact | Where |
+|---|------|-------|
+| K1 | xtrabackup_checkpoints has `lock_ddl_type`; prepare reads it to know it must process .crpt/.del/.ren/.new | xb:2967-2975 |
