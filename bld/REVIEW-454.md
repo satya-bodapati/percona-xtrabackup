@@ -128,6 +128,13 @@ and the changes made during the copy are only in `xtrabackup_logfile`.
 InnoDB crash recovery on the backup directory. The server is not involved:
 XtraBackup contains InnoDB and runs the recovery itself.
 
+Prepare does two things. First it applies the redo recorded during the
+backup, which is in `xtrabackup_logfile`, so that every page reaches the
+moment the backup finished. Then it applies the undo log, which is in the
+undo tablespaces (`undo_001`, `undo_002`, ...) copied into the backup
+directory, to roll back the transactions that were still running at that
+moment.
+
 **Reading the backup's own settings.** Prepare does not read the server's
 `my.cnf`. It reads `backup-my.cnf`, written by the backup, which has the
 InnoDB settings of the server the backup came from: page size, system
@@ -170,22 +177,24 @@ made. Each changed page gets the LSN of the last record applied. When all
 pages of the batch are done, the changed pages are written to disk, the
 buffer pool and the hash table are emptied, and parsing continues.
 
-**End of roll forward.** After the last record, which is at the LSN
+**End of the redo apply phase.** After the last record, which is at the LSN
 reported by `log_status` during the backup, every page is at the same
 point in time. All changed pages are written to disk before anything else
 happens. With `--apply-redo-only` prepare stops here.
 
-**Roll back.** The redo also contained changes of transactions that had not
-committed at the moment of `log_status`, so those changes are now in the
-pages. XtraBackup replaces the copied redo log with new, empty redo files
-(the rollback writes redo like a running server) and starts InnoDB as on a
-server restart. InnoDB reads the undo log headers to find the transactions
-that were active, and a background thread rolls them back using their undo
-records. To roll back a row, InnoDB needs the table definition. XtraBackup
-reads the SDI of `mysql.ibd` once, to learn which tablespace holds which
-table, and then loads each table that has to be rolled back from the SDI
-in that table's own `.ibd` file. Transactions in XA PREPARED state are
-kept, unless `--rollback-prepared-trx` is used.
+**Undo apply (roll back).** When the backup finished, some transactions
+were still running and had not committed. Their changes are in the redo,
+so after the redo apply phase they are in the pages too, and they must be
+removed. XtraBackup replaces the copied redo log with new, empty redo files
+(rolling back writes redo, like on a running server) and starts InnoDB as
+on a server restart. InnoDB reads the undo log pages from the undo
+tablespaces in the backup directory (brought up to date by the redo apply
+phase like every other page), finds the transactions that had not
+committed, and a background thread rolls them back using their undo
+records. To apply undo, InnoDB needs the table definitions; XtraBackup
+loads them from the SDI (Serialized Dictionary Information) stored in the
+`.ibd` files of the backup. Transactions in XA PREPARED state are kept,
+unless `--rollback-prepared-trx` is used.
 
 **Finishing.** InnoDB shuts down and writes all changed pages. The redo
 file is renamed back to `xtrabackup_logfile` and marked as applied, so a
@@ -216,9 +225,9 @@ incremental has its own `xtrabackup_logfile` with the redo written during
 it.
 
 **Changed pages only.** The copy threads read every page of every InnoDB
-file and keep a page only if its LSN is greater than or equal to
-`from_lsn`. The incremental therefore reads as much as a full backup but
-writes only the changed pages. For each InnoDB file it writes two files:
+file in the server's data directory and keep a page only if its LSN is
+greater than or equal to `from_lsn`; only those pages are written to the
+backup. For each InnoDB file the incremental writes two files:
 
 - `<table>.delta`: the changed pages, each with its page number, in blocks
   of a header page (the list of page numbers) followed by the pages;
@@ -229,9 +238,9 @@ Non-InnoDB files and MyRocks files are copied in full every time.
 `xtrabackup_checkpoints` has `backup_type = incremental` and the
 `from_lsn` used.
 
-With `--page-tracking`, the server records which pages change, and
-XtraBackup asks it for the pages changed since `from_lsn` and reads only
-those, instead of reading every page. See
+With `--page-tracking`, the server records which pages change.
+XtraBackup asks it for the pages changed since the earlier backup and
+reads only those, without reading every file in the data directory. See
 [Take an incremental backup using page tracking](page-tracking.md).
 
 ### 4. How an incremental backup is prepared
@@ -292,67 +301,42 @@ before starting the server.
 
 ## B. What is wrong or missing in the PR
 
+If the explanation page is replaced by the sections in part A, most gaps in
+it are covered by that text (redo copied before any data file, the
+`log_status` consistency point and the info files, MyRocks checkpoints,
+how prepare works, `--apply-redo-only` for incrementals). The image
+`xtrabackup-process.png` (no lock step, data and redo copy ending
+together) is replaced by the diagrams.
+
+These remain, because the same statements are also in the how-to and
+reference pages:
+
 1. **"PXB skips backup locks only when every table uses InnoDB"**
-   (explanation and reference). With the default `--lock-ddl=ON` the
-   backup lock is always taken, at the start. The "only if there are
-   MyISAM tables" rule is for `--lock-ddl=OFF`. The `general_log` example
-   is also wrong: the check counts only MyISAM and RocksDB tables, and
-   `general_log` is a CSV table.
-2. **FTWRL on MySQL.** The PR says FTWRL is a fallback "when backup locks
-   are unavailable". In 8.4 the real rule: on MySQL (not Percona Server),
-   when the server has MyISAM tables, XtraBackup takes
-   `FLUSH TABLES WITH READ LOCK` before copying the non-InnoDB files, in
-   addition to `LOCK INSTANCE FOR BACKUP`, and holds it to the end. All
-   writes stop for that time. Also with `--slave-info` on a replica not
-   using GTID auto-position. This is the biggest difference between MySQL
-   and Percona Server for users and should be stated clearly.
-3. **When the lock is taken before non-InnoDB files** is not explained;
-   the PR lists phases with "backup lock" in every row and never says
-   why the non-InnoDB files need it.
-4. **Redo at start.** The PR says the redo thread copies "from that
-   checkpoint LSN". It does not say that the redo not yet checkpointed is
-   copied first, before any data file, and why.
-5. **`log_status` and the info files.** The PR mentions `log_status` but
-   not that the binary log position, GTID set and replica positions in
-   `xtrabackup_binlog_info` / `xtrabackup_slave_info` all come from it, as
-   one snapshot, and that this is the point the backup represents.
-   `xtrabackup_checkpoints` fields are described but not when it is
-   written.
-6. **MyRocks.** The PR only says MyRocks is always copied in full. The
-   checkpoint mechanism (repeated checkpoints with
-   `--rocksdb-checkpoint-max-age` / `-max-count`, WAL at the consistency
-   point) is missing.
-7. **Image `xtrabackup-process.png`**: no lock step, and data copy and
-   redo copy end together at "final sync". In fact the InnoDB copy ends
-   first, the non-InnoDB files follow, and redo is copied until the
-   `log_status` LSN. Replace with the five diagrams.
-8. **Prepare.** The PR describes roll forward and roll back in general
-   terms. Missing: that prepare reads `backup-my.cnf` and the backup state
-   from `xtrabackup_checkpoints` first; the rename of `xtrabackup_logfile`;
-   how redo is parsed and applied in batches and what `--use-memory`
-   controls; that the read I/O threads read and change pages in parallel
-   (`--innodb-read-io-threads`); that all pages are written to disk before
-   rollback; that new redo files are created for the rollback; where the
-   table definitions come from (the PR says SDI "inside each tablespace";
-   `mysql.ibd` SDI is also read, to map tables to tablespaces); XA
-   PREPARED; and the final state written to `xtrabackup_checkpoints`.
-9. **Incremental backup.** "Copies pages whose LSN is newer than the
-   previous backup `to_lsn`": the rule is greater than or equal. Not said:
-   every page is still read unless `--page-tracking` is used, and what
-   `.delta`/`.meta` contain.
-10. **Incremental prepare** is one sentence. Missing: `--apply-redo-only`
-    on every step except the last, why, the order check, and that
-    non-InnoDB files come from the last incremental.
-11. **`--register-redo-log-consumer`**: "the server can pause writes
-    briefly when the consumer advances". The server waits when XtraBackup
-    falls behind (it cannot reuse redo XtraBackup has not read), not when
-    it advances.
-12. **Copy-back order**: `#innodb_redo` is created before the system
-    tablespace, the buffer pool dump is copied after the parallel part.
-13. **"Final sync"** is not a term users can find in the code or the
-    log. Use the real steps (binary log flush, `log_status`, redo stop).
-14. **`--parallel` for delta apply "from 8.4.0-3"**: could not confirm the
-    version from code; please check the release notes.
+   (reference, "When are backup locks skipped?"). With the default
+   `--lock-ddl=ON` the backup lock is always taken, at the start. The
+   "only if there are MyISAM tables" rule applies to `--lock-ddl=OFF`. The
+   `general_log` example is wrong: the check counts only MyISAM and
+   RocksDB tables, and `general_log` is a CSV table.
+2. **FTWRL on MySQL** (reference table, how-to lock section). The PR says
+   FTWRL is a fallback "when backup locks are unavailable". The real rule:
+   on MySQL (not Percona Server), when the server has MyISAM tables,
+   XtraBackup also takes `FLUSH TABLES WITH READ LOCK` before copying the
+   non-InnoDB files and holds it to the end, so all writes stop for that
+   time; also with `--slave-info` on a replica without GTID
+   auto-position. This is the main lock difference between MySQL and
+   Percona Server and should be stated.
+3. **`--register-redo-log-consumer`** (how-to and reference): "the server
+   can pause writes briefly when the consumer advances". The server waits
+   when XtraBackup falls behind (it cannot reuse redo XtraBackup has not
+   read), not when it advances.
+4. **Copy-back order** (reference): `#innodb_redo` is created before the
+   system tablespace, the buffer pool dump is copied after the parallel
+   part.
+5. **"Final sync"** (all three pages) is not a term users can find in the
+   log. Use the real steps: binary log flush, `log_status`, redo stop.
+6. **`--parallel` for delta apply "from 8.4.0-3"** (how-to, reference):
+   could not confirm the version from code; please check the release
+   notes.
 
 ---
 
