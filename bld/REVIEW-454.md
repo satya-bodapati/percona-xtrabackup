@@ -308,27 +308,27 @@ how prepare works, `--apply-redo-only` for incrementals). The image
 `xtrabackup-process.png` (no lock step, data and redo copy ending
 together) is replaced by the diagrams.
 
-These remain, because the same statements are also in the how-to and
-reference pages:
+PR 454 removes `how-xtrabackup-works.md` and replaces it with the three new
+pages, so every mistake below is fixed in this PR, including the ones the
+PR copied from the old page (marked "old page").
 
-1. **"PXB skips backup locks only when every table uses InnoDB"**
-   (reference, "When are backup locks skipped?"). With the default
+1. **Backup locks skipped "when every table uses InnoDB"** (reference,
+   "When are backup locks skipped?"; old page). With the default
    `--lock-ddl=ON` the backup lock is always taken, at the start. The
    "only if there are MyISAM tables" rule applies to `--lock-ddl=OFF`. The
    `general_log` example is wrong: the check counts only MyISAM and
    RocksDB tables, and `general_log` is a CSV table.
-2. **FTWRL on MySQL** (reference table, how-to lock section). The PR says
-   FTWRL is a fallback "when backup locks are unavailable". The real rule:
-   on MySQL (not Percona Server), when the server has MyISAM tables,
-   XtraBackup also takes `FLUSH TABLES WITH READ LOCK` before copying the
-   non-InnoDB files and holds it to the end, so all writes stop for that
-   time; also with `--slave-info` on a replica without GTID
-   auto-position. This is the main lock difference between MySQL and
-   Percona Server and should be stated.
-3. **`--register-redo-log-consumer`** (how-to and reference): "the server
-   can pause writes briefly when the consumer advances". The server waits
-   when XtraBackup falls behind (it cannot reuse redo XtraBackup has not
-   read), not when it advances.
+2. **FTWRL on MySQL** (reference, how-to lock section; old page). The PR
+   says FTWRL is a fallback "when backup locks are unavailable"; the old
+   page said only for `--slave-info`. The real rule: on MySQL (not Percona
+   Server), when the server has MyISAM tables, XtraBackup also takes
+   `FLUSH TABLES WITH READ LOCK` before copying the non-InnoDB files and
+   holds it to the end, so all writes stop for that time; also with
+   `--slave-info` on a replica without GTID auto-position.
+3. **`--register-redo-log-consumer`** (how-to, reference; old page): "the
+   server can pause writes briefly when the consumer advances". The server
+   waits only when XtraBackup falls behind (it cannot reuse redo
+   XtraBackup has not read).
 4. **Copy-back order** (reference): `#innodb_redo` is created before the
    system tablespace, the buffer pool dump is copied after the parallel
    part.
@@ -337,6 +337,12 @@ reference pages:
 6. **`--parallel` for delta apply "from 8.4.0-3"** (how-to, reference):
    could not confirm the version from code; please check the release
    notes.
+
+### Other pages, to fix separately
+
+Pages outside this PR may repeat items 1-3 (for example
+`reduction-in-locks.md`, `privileges.md`, `flush-tables-with-read-lock.md`,
+the option reference). To check and fix in a separate change.
 
 ---
 
@@ -390,8 +396,11 @@ More in `bld/diagram/NOTES.md`.
 >    prepare, incremental backup, incremental prepare, copy-back? Each
 >    section gets an animated diagram (attached). Reduced lock and page
 >    tracking get a short paragraph each with a link to their own pages.
-> 2. Corrections: backup locks are always taken with the default
->    `--lock-ddl=ON`; on MySQL with MyISAM tables PXB also takes FTWRL
->    before copying non-InnoDB files; incremental prepare needs
->    `--apply-redo-only` on every step but the last. Proposed text for all
+> 2. Corrections, including some carried over from the old page: backup
+>    locks are always taken with the default `--lock-ddl=ON` (the "all
+>    InnoDB" rule is for `--lock-ddl=OFF`); on MySQL with MyISAM tables PXB
+>    also takes FTWRL before copying non-InnoDB files; the redo consumer
+>    makes the server wait only when PXB falls behind; the copy-back order;
+>    "final sync" is not a term users can find in the log; please confirm
+>    the 8.4.0-3 version for parallel delta apply. Proposed text for all
 >    five sections is in the notes.
