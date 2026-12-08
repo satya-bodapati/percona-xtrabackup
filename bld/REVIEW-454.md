@@ -109,7 +109,9 @@ binary log up to that position, then writes:
 `backup_type = full-backuped`, `from_lsn = 0`, `to_lsn` (the checkpoint
 LSN at the consistency point) and `last_lsn` (the LSN where the redo copy
 stopped). Then it releases the locks, copies the buffer pool dump if
-there is one, and writes `backup-my.cnf` and `xtrabackup_info`.
+there is one, and writes `backup-my.cnf` (the InnoDB settings of this
+server, which prepare uses instead of a `my.cnf`) and `xtrabackup_info`
+(a summary: tool and server versions, times, binary log position, LSNs).
 
 With `--lock-ddl=REDUCED`, the backup lock is taken only after the InnoDB
 files are copied, so DDL can run during most of the backup. XtraBackup
@@ -122,43 +124,78 @@ tables changed by it. See [Reduced backup lock time](reduction-in-locks.md).
 
 A backup cannot be used as it is: its pages come from different moments
 and the changes made during the copy are only in `xtrabackup_logfile`.
-`xtrabackup --prepare` makes it consistent by running InnoDB crash
-recovery on the backup directory. The server is not involved; XtraBackup
-contains InnoDB and runs recovery itself.
+`xtrabackup --prepare --target-dir=<backup>` makes it consistent by running
+InnoDB crash recovery on the backup directory. The server is not involved:
+XtraBackup contains InnoDB and runs the recovery itself.
 
-**Roll forward.** `xtrabackup_logfile` becomes the redo log of the backup.
-Recovery reads it from the checkpoint where the redo copy started, in
-64 KB chunks, and collects the records in memory, grouped by page. When
-that memory (`--use-memory`) is full, recovery applies a batch: it reads
-the pages, applies each record whose LSN is newer than the LSN stored on
-the page (older records are skipped, the page already has them because it
-was copied later), writes the pages back, and continues reading redo.
-When all redo is applied, every page is at the same point: the moment of
-`log_status`. All redo is applied before rollback starts; the pages of the
-last batch can stay in memory and are written to disk with the rollback
-changes at shutdown.
+**Reading the backup's own settings.** Prepare does not read the server's
+`my.cnf`. It reads `backup-my.cnf`, written by the backup, which has the
+InnoDB settings of the server the backup came from: page size, system
+tablespace layout, undo tablespaces, checksum algorithm and encryption
+settings. It then reads `xtrabackup_checkpoints`. `backup_type =
+full-backuped` means the backup has not been prepared yet; `log-applied`
+means it was prepared with `--apply-redo-only`; `full-prepared` means it is
+already prepared. For an encrypted backup, the keyring is loaded so the
+tablespace keys can be read.
 
-**New redo files.** The copied redo log is full and cannot be reused, so
-XtraBackup creates new, empty redo files. The rollback writes its own redo
-to them, like a running server.
+**Turning the copied redo into a redo log.** XtraBackup renames
+`xtrabackup_logfile` to `#innodb_redo/#ib_redo0`, so that InnoDB finds it
+as its own redo log, and starts InnoDB on the backup directory.
+
+**Memory.** Prepare uses an InnoDB buffer pool whose size is set by
+`--use-memory` (default 100 MB). The buffer pool holds both the pages being
+changed and the parsed redo records waiting to be applied, so its size
+decides how much redo can be applied in one batch. A larger value means
+fewer batches and fewer page reads; `--use-free-memory-pct` sizes it from
+the free memory of the host instead (see
+[Smart memory estimation](smart-memory-estimation.md)).
+
+**Parsing the redo.** Recovery reads the redo log from the checkpoint at
+which the backup started copying it, in chunks of 64 KB. It parses each
+record and stores it in a hash table, grouped by the page it changes. When
+the records fill the memory available to them, or the end of the redo is
+reached, recovery applies what it has collected (a batch) and then
+continues parsing.
+
+**Applying a batch.** For every page in the hash table, recovery checks
+whether the page is already in the buffer pool. If it is, the records are
+applied at once. If it is not, an asynchronous read is issued for it (and
+for the pages next to it that also have records). The read I/O threads,
+`--innodb-read-io-threads` (default 4, up to 64), read these pages from
+the data files and apply the records to each page as soon as it is read,
+so many pages are read and changed in parallel. A record is applied only
+if its LSN is newer than or equal to the LSN stored on the page; older
+records are skipped, because the page was copied after that change was
+made. Each changed page gets the LSN of the last record applied. When all
+pages of the batch are done, the changed pages are written to disk, the
+buffer pool and the hash table are emptied, and parsing continues.
+
+**End of roll forward.** After the last record, which is at the LSN
+reported by `log_status` during the backup, every page is at the same
+point in time. All changed pages are written to disk before anything else
+happens. With `--apply-redo-only` prepare stops here.
 
 **Roll back.** The redo also contained changes of transactions that had not
-committed at the moment of `log_status`; after roll forward those changes
-are in the pages. InnoDB finds these transactions in the undo log headers
-and rolls them back using the undo records, as on a server restart. To roll
-back a row InnoDB needs the table definition. XtraBackup builds the data
-dictionary from the SDI in `mysql.ibd` (schemas, tables, indexes), and
-loads each table it needs from the SDI stored in that table's own `.ibd`
-file. Transactions in XA PREPARED state are kept, unless
-`--rollback-prepared-trx` is used.
+committed at the moment of `log_status`, so those changes are now in the
+pages. XtraBackup replaces the copied redo log with new, empty redo files
+(the rollback writes redo like a running server) and starts InnoDB as on a
+server restart. InnoDB reads the undo log headers to find the transactions
+that were active, and a background thread rolls them back using their undo
+records. To roll back a row, InnoDB needs the table definition. XtraBackup
+reads the SDI of `mysql.ibd` once, to learn which tablespace holds which
+table, and then loads each table that has to be rolled back from the SDI
+in that table's own `.ibd` file. Transactions in XA PREPARED state are
+kept, unless `--rollback-prepared-trx` is used.
 
-**Shutdown.** InnoDB shuts down and writes all changed pages. The backup is
-now `full-prepared` and can be restored.
+**Finishing.** InnoDB shuts down and writes all changed pages. The redo
+file is renamed back to `xtrabackup_logfile` and marked as applied, so a
+second `--prepare` does not apply it again. `xtrabackup_checkpoints` is
+rewritten with `backup_type = full-prepared` (or `log-applied` with
+`--apply-redo-only`). A `full-prepared` backup can be restored.
 
-With `--apply-redo-only`, prepare stops after roll forward and does not
-roll back (`backup_type = log-applied`). This is needed only when
-incremental backups will be applied on top (section 4). `--apply-log-only`
-is an old name of the same option.
+`--apply-redo-only` is needed only when incremental backups will be
+applied on top (section 4). `--apply-log-only` is an old name of the same
+option.
 
 ### 3. How an incremental backup works
 
@@ -289,11 +326,16 @@ before starting the server.
    redo copy end together at "final sync". In fact the InnoDB copy ends
    first, the non-InnoDB files follow, and redo is copied until the
    `log_status` LSN. Replace with the five diagrams.
-8. **Prepare.** Does not say that all redo is applied before rollback,
-   that new redo files are created for the rollback, or where table
-   definitions come from (the PR says SDI "inside each tablespace"; the
-   dictionary is built from `mysql.ibd` and each table is loaded from its
-   own `.ibd`). XA PREPARED handling is missing.
+8. **Prepare.** The PR describes roll forward and roll back in general
+   terms. Missing: that prepare reads `backup-my.cnf` and the backup state
+   from `xtrabackup_checkpoints` first; the rename of `xtrabackup_logfile`;
+   how redo is parsed and applied in batches and what `--use-memory`
+   controls; that the read I/O threads read and change pages in parallel
+   (`--innodb-read-io-threads`); that all pages are written to disk before
+   rollback; that new redo files are created for the rollback; where the
+   table definitions come from (the PR says SDI "inside each tablespace";
+   `mysql.ibd` SDI is also read, to map tables to tablespaces); XA
+   PREPARED; and the final state written to `xtrabackup_checkpoints`.
 9. **Incremental backup.** "Copies pages whose LSN is newer than the
    previous backup `to_lsn`": the rule is greater than or equal. Not said:
    every page is still read unless `--page-tracking` is used, and what
@@ -337,7 +379,13 @@ More in `bld/diagram/NOTES.md`.
 | Redo stop at log_status LSN; to_lsn / last_lsn | xb:4943-4971 |
 | Unlock, buffer pool dump, final RocksDB, backup-my.cnf, xtrabackup_info | bc:1711-1770 |
 | Prepare: 64 KB scan, hash, batches, `start_lsn >= page_lsn` | log0recv.cc:4175-4196, 2734-2800, 3068 |
-| Last batch not force-flushed (allow_ibuf=true) | log0recv.cc:1285 (`if (!allow_ibuf)`), srv0start.cc:2167 |
+| Prepare reads backup-my.cnf as its config | xb:8488-8495 (`load_defaults`), bm `write_backup_config_file` |
+| Backup state check (full-backuped / log-applied / full-prepared) | xb:7328-7348 |
+| xtrabackup_logfile -> #innodb_redo/#ib_redo0, renamed back + creator cleared at end | xb:5123-5135, 5318-5323, 6211-6275, 5188-5197 |
+| --use-memory default 100 MB, --use-free-memory-pct | xb:171, 936-943, 2395-2420 |
+| Read I/O threads default 4 (4..64), apply on read completion | xb:320, 1713-1716; buf0buf.cc:5903-5906 |
+| All pages flushed after the last batch, before rollback | srv0start.cc:2215-2217 (`buf_flush_sync_all_buf_pools`) |
+| mysql.ibd SDI -> table id to space map; table loaded from own .ibd SDI on open | xb:2848-2853, xb_dict.cc:271-300, dict0dd.cc:1814 |
 | New redo files for rollback | srv0start.cc:2287-2293 |
 | Dictionary from mysql.ibd SDI, tables from own .ibd SDI | xb:2852, xb_dict.cc:835-850, xb_dict.cc:225-260 |
 | XA PREPARED kept | trx0roll.cc:712-716 |
