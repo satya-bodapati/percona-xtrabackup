@@ -10,6 +10,10 @@ xtrabackup-incremental-backup.gif, xtrabackup-incremental-page-tracking.gif,
 xtrabackup-incremental-prepare.gif, xtrabackup-reduced-lock-backup.gif,
 xtrabackup-reduced-lock-prepare.gif.
 
+Where they go: "How XtraBackup works" = backup, prepare, incremental-backup,
+incremental-prepare, copy-back. Reduced-lock GIFs on the --lock-ddl page,
+page-tracking GIF on the page-tracking page.
+
 ## Scene A: backup (`--lock-ddl=ON`, the default)
 
 Layout: left column MySQL server (SQL, redo log ring with moving write head, InnoDB files,

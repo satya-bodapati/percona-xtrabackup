@@ -40,6 +40,12 @@ These came from review with the PXB team. Do not undo them without asking.
    copy-back, incremental backup (full scan), incremental backup
    (`--page-tracking`), incremental prepare chain, reduced-lock backup,
    reduced-lock prepare.
+   **Placement (decided with Satya, 2026-12-08):** the "How XtraBackup works"
+   page shows only the 5 core GIFs: full backup, full prepare, incremental
+   backup, incremental prepare, copy-back. Reduced lock (backup + prepare)
+   goes on the `--lock-ddl` page, with one line that it works the same for
+   incremental (`.delta` instead of `.ibd`). Page tracking goes on the
+   page-tracking page. No combined GIFs (lock mode x backup type).
 4. **Real mechanics, step by step, slow.** For example prepare shows: read redo
    in 64 KB chunks, hash table, LSN comparison (`start_lsn >= page_lsn`),
    page reads by I/O threads, apply, flush, InnoDB starting normally, undo
