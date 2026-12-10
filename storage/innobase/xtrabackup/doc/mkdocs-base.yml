@@ -123,6 +123,7 @@ nav:
       - backup_scenarios/full_backup.md
       - backup_scenarios/incremental_backup.md
       - backup_scenarios/compressed_backup.md
+      - backup_scenarios/snapshot_backup.md
       - xtrabackup_bin/partial_backups.md
   - User’s Manual:
       - manual.md

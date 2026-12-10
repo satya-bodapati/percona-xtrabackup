@@ -1,0 +1,65 @@
+#!/bin/bash
+#
+# Reference --snapshot-command for Percona XtraBackup: LVM thin snapshot.
+#
+# xtrabackup runs this program, without arguments, when it is ready for the
+# snapshot. It takes a thin snapshot of the logical volume that holds the
+# MySQL data directory and prints the snapshot ID as its last line.
+#
+#   PXB_LVM_VG=vg0 PXB_LVM_LV=mysql xtrabackup --backup --snapshot \
+#       --snapshot-command=/usr/local/bin/pxb-snap-lvm --target-dir=/backups/b1
+#
+# Environment set by xtrabackup:
+#   PXB_BACKUP_ID   UUID of the backup; used in the snapshot name
+#
+# Environment you must set:
+#   PXB_LVM_VG      volume group
+#   PXB_LVM_LV      thin logical volume with the data directory
+#
+# Privileges: lvcreate needs root. Install this script owned by root and
+# not writable by anyone else, and allow the user that runs xtrabackup to
+# run exactly this:
+#   mysql ALL=(root) NOPASSWD: /usr/sbin/lvcreate
+# or wrap the lvcreate call in a root-owned script and allow only that.
+#
+# Use a thin volume. A classic LVM snapshot slows down writes while it
+# exists and becomes invalid when its space runs out.
+#
+# The snapshot is on the same storage as the data: it protects against
+# mistakes, not against losing the disk. The files xtrabackup writes
+# (--target-dir or the stream) must be on another logical volume.
+#
+# To restore:
+#   lvcreate -s -kn -n mysql_restored <vg>/pxb-<backup id> ; mount it
+#   put the files xtrabackup wrote in <datadir>/.pxb_stash/
+#   xtrabackup --prepare --target-dir=<datadir>
+
+set -u
+
+if [ -z "${PXB_BACKUP_ID:-}" ] ; then
+    echo "pxb-snap-lvm: PXB_BACKUP_ID must be set" >&2
+    exit 2
+fi
+if [ -z "${PXB_LVM_VG:-}" ] || [ -z "${PXB_LVM_LV:-}" ] ; then
+    echo "pxb-snap-lvm: set PXB_LVM_VG and PXB_LVM_LV" >&2
+    exit 2
+fi
+
+name="pxb-$PXB_BACKUP_ID"
+
+run=""
+[ "$(id -u)" -eq 0 ] || run="sudo -n"
+
+# A snapshot of a thin volume is atomic. Its output goes to stderr: stdout
+# is read by xtrabackup.
+$run lvcreate --snapshot --name "$name" "$PXB_LVM_VG/$PXB_LVM_LV" >&2 || {
+    echo "pxb-snap-lvm: lvcreate failed" >&2
+    exit 1
+}
+
+# Lines of the form key=value are stored with the backup. The last line is
+# the snapshot ID.
+echo "provider=lvm"
+echo "vg=$PXB_LVM_VG"
+echo "origin=$PXB_LVM_LV"
+echo "$PXB_LVM_VG/$name"

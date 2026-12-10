@@ -1,0 +1,19 @@
+# Reference snapshot commands
+
+Programs for `xtrabackup --backup --snapshot --snapshot-command=...`. Each
+takes a storage snapshot of the volume with the MySQL data directory and
+prints the snapshot ID as its last line. They are starting points: read the
+header of the one you use, and adapt it to your storage.
+
+| Program | Storage | What you set |
+| --- | --- | --- |
+| `pxb-snap-zfs` | ZFS dataset | nothing; `PXB_ZFS_DATASET` to override |
+| `pxb-snap-lvm` | LVM thin volume | `PXB_LVM_VG`, `PXB_LVM_LV` |
+| `pxb-snap-ebs` | Amazon EBS volume | `PXB_EBS_VOLUME_ID` |
+| `pxb-snap-ebs-wait` | Amazon EBS, as `--snapshot-wait-command` | nothing |
+
+They have been run against stub commands only, not yet against real ZFS,
+LVM or EBS.
+
+The contract between xtrabackup and such a program is described in the
+documentation, under Backup Scenarios, Snapshot Backup.

@@ -1,0 +1,73 @@
+#!/bin/bash
+#
+# Reference --snapshot-command for Percona XtraBackup: Amazon EBS.
+#
+# xtrabackup runs this program, without arguments, when it is ready for the
+# snapshot. It starts a snapshot of the EBS volume that holds the MySQL data
+# directory and prints the snapshot ID as its last line.
+#
+#   PXB_EBS_VOLUME_ID=vol-0abc123 xtrabackup --backup --snapshot \
+#       --snapshot-command=/usr/local/bin/pxb-snap-ebs \
+#       --snapshot-wait-command=/usr/local/bin/pxb-snap-ebs-wait \
+#       --stream=xbstream --target-dir=/tmp/pxb | xbcloud put ... b1
+#
+# Environment set by xtrabackup:
+#   PXB_BACKUP_ID      UUID of the backup; stored as a tag on the snapshot
+#
+# Environment you must set:
+#   PXB_EBS_VOLUME_ID  the volume with the data directory
+# Optional:
+#   AWS_REGION, AWS_PROFILE and the rest of the AWS CLI configuration
+#
+# Privileges: an instance role or user allowed ec2:CreateSnapshot and
+# ec2:CreateTags on that volume. No root is needed.
+#
+# create-snapshot returns as soon as the snapshot is started. That fixes
+# its point in time, which is all xtrabackup waits for; DDL is blocked on
+# the server meanwhile. The upload to S3 goes on in the background and can
+# take hours for a first snapshot: use pxb-snap-ebs-wait as
+# --snapshot-wait-command if xtrabackup should return only when it is done.
+#
+# The data directory must be on this one volume. The files xtrabackup
+# writes must not be on it: stream them to object storage.
+#
+# To restore:
+#   aws ec2 create-volume --snapshot-id <snapshot id> ... ; attach, mount
+#   put the files xtrabackup wrote in <datadir>/.pxb_stash/
+#   xtrabackup --prepare --target-dir=<datadir>
+
+set -u
+
+if [ -z "${PXB_BACKUP_ID:-}" ] ; then
+    echo "pxb-snap-ebs: PXB_BACKUP_ID must be set" >&2
+    exit 2
+fi
+if [ -z "${PXB_EBS_VOLUME_ID:-}" ] ; then
+    echo "pxb-snap-ebs: set PXB_EBS_VOLUME_ID" >&2
+    exit 2
+fi
+
+snapshot_id=$(aws ec2 create-snapshot \
+    --volume-id "$PXB_EBS_VOLUME_ID" \
+    --description "Percona XtraBackup $PXB_BACKUP_ID" \
+    --tag-specifications \
+    "ResourceType=snapshot,Tags=[{Key=pxb-backup-id,Value=$PXB_BACKUP_ID}]" \
+    --query SnapshotId --output text) || {
+    echo "pxb-snap-ebs: create-snapshot failed" >&2
+    exit 1
+}
+
+case "$snapshot_id" in
+    snap-*) ;;
+    *)
+        echo "pxb-snap-ebs: unexpected answer '$snapshot_id'" >&2
+        exit 1
+        ;;
+esac
+
+# Lines of the form key=value are stored with the backup. The last line is
+# the snapshot ID.
+echo "provider=ebs"
+echo "volume_id=$PXB_EBS_VOLUME_ID"
+[ -z "${AWS_REGION:-}" ] || echo "region=$AWS_REGION"
+echo "$snapshot_id"

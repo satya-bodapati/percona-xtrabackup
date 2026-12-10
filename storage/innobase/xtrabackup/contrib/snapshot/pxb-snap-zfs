@@ -1,0 +1,59 @@
+#!/bin/bash
+#
+# Reference --snapshot-command for Percona XtraBackup: ZFS.
+#
+# xtrabackup runs this program, without arguments, when it is ready for the
+# snapshot. It takes a snapshot of the dataset that holds the MySQL data
+# directory and prints the snapshot ID as its last line.
+#
+#   xtrabackup --backup --snapshot \
+#       --snapshot-command=/usr/local/bin/pxb-snap-zfs \
+#       --stream=xbstream --target-dir=/tmp/pxb | xbcloud put ... b1
+#
+# Environment set by xtrabackup:
+#   PXB_BACKUP_ID   UUID of the backup; used in the snapshot name
+#   PXB_DATADIR     MySQL data directory
+#
+# Optional environment:
+#   PXB_ZFS_DATASET dataset to snapshot; by default the one PXB_DATADIR is on
+#
+# Privileges: the user that runs xtrabackup needs
+#   zfs allow <user> snapshot <dataset>
+# No root is needed.
+#
+# The data directory must be on one dataset. The files xtrabackup writes
+# (--target-dir or the stream) must not be on that dataset.
+#
+# To restore:
+#   zfs clone <dataset>@pxb-<backup id> <new dataset>     (or zfs rollback)
+#   put the files xtrabackup wrote in <new datadir>/.pxb_stash/
+#   xtrabackup --prepare --target-dir=<new datadir>
+
+set -u
+
+if [ -z "${PXB_BACKUP_ID:-}" ] || [ -z "${PXB_DATADIR:-}" ] ; then
+    echo "pxb-snap-zfs: PXB_BACKUP_ID and PXB_DATADIR must be set" >&2
+    exit 2
+fi
+
+dataset=${PXB_ZFS_DATASET:-}
+if [ -z "$dataset" ] ; then
+    dataset=$(zfs list -H -o name "$PXB_DATADIR") || {
+        echo "pxb-snap-zfs: cannot find the dataset of $PXB_DATADIR" >&2
+        exit 1
+    }
+fi
+
+name="pxb-$PXB_BACKUP_ID"
+
+# Atomic: the snapshot is the dataset at one instant.
+zfs snapshot "$dataset@$name" || {
+    echo "pxb-snap-zfs: zfs snapshot $dataset@$name failed" >&2
+    exit 1
+}
+
+# Lines of the form key=value are stored with the backup. The last line is
+# the snapshot ID.
+echo "provider=zfs"
+echo "dataset=$dataset"
+echo "$name"

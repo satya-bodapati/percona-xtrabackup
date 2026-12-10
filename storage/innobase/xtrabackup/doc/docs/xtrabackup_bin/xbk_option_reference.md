@@ -782,6 +782,40 @@ on this backup and issuing a `CHANGE MASTER` command with the binary log
 position saved in the `xtrabackup_slave_info` file.
 
 
+### --snapshot()
+Take a snapshot backup: do not copy the data files, but hand off to an
+external party that takes a storage snapshot of the data volume, then copy
+the redo log, the binary log and the metadata up to the consistency point.
+The data stays in the snapshot; the backup is the snapshot plus the files
+*xtrabackup* writes. Requires `--snapshot-command` or
+`--snapshot-control-fd`. See [Snapshot Backup](../backup_scenarios/snapshot_backup.md).
+
+
+### --snapshot-command(=PATH)
+Absolute path of a program that *xtrabackup* runs, without arguments and
+without a shell, when it is ready for the snapshot. The program takes the
+snapshot and prints the snapshot ID as its last line of output. Cannot be
+used with `--snapshot-control-fd`.
+
+
+### --snapshot-control-fd(=FD)
+Number of a file descriptor inherited from the parent process: one end of a
+connected stream socket. *xtrabackup* announces on it that it is ready for
+the snapshot and reads the snapshot ID. Cannot be used with
+`--snapshot-command`.
+
+
+### --snapshot-timeout(=SECONDS)
+Maximum time that *xtrabackup* waits for the snapshot. DDL is blocked on the
+server during the wait. The default is 300.
+
+
+### --snapshot-wait-command(=PATH)
+With `--snapshot-command`: absolute path of a program that returns when the
+storage provider reports the snapshot complete. It runs after *xtrabackup*
+has written its files, while the server is not locked.
+
+
 ### --socket()
 This option accepts a string argument that specifies the socket to use when
 connecting to the local database server with a UNIX domain socket. It is
