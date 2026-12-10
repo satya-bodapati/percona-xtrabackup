@@ -249,6 +249,7 @@ static void snapshot_backup_at_exit() {
 }
 
 std::string xb_snapshot_doublewrite_dir_rel = ".";
+std::string xb_snapshot_undo_dir_rel = ".";
 
 /** Read one value from the server.
 @param[in]  query  query returning one row with one non-NULL column
@@ -348,6 +349,7 @@ static bool snapshot_preflight(std::string *error) {
     dblwr_dir.insert(0, "#");
   }
 
+  std::string data_home_rel;
   const struct {
     const char *name;
     std::string value;
@@ -356,11 +358,11 @@ static bool snapshot_preflight(std::string *error) {
       {"innodb_data_home_dir",
        snapshot_server_value(
            "SELECT IFNULL(@@GLOBAL.innodb_data_home_dir, '')"),
-       &rel},
+       &data_home_rel},
       {"innodb_undo_directory",
        snapshot_server_value(
            "SELECT IFNULL(@@GLOBAL.innodb_undo_directory, '')"),
-       &rel},
+       &xb_snapshot_undo_dir_rel},
       {"innodb_doublewrite_dir", dblwr_dir, &xb_snapshot_doublewrite_dir_rel},
   };
   for (const auto &dir : dirs) {
@@ -371,6 +373,16 @@ static bool snapshot_preflight(std::string *error) {
                "would not contain it.";
       return false;
     }
+  }
+
+  /* --prepare looks for the system tablespace in the directory it is given.
+  The undo and doublewrite directories may be subdirectories; they are
+  recorded in backup-my.cnf. */
+  if (data_home_rel != ".") {
+    *error = "innodb_data_home_dir is the subdirectory '" + data_home_rel +
+             "' of the datadir. Snapshot backups need the system tablespace "
+             "in the datadir itself.";
+    return false;
   }
 
   if (have_rocksdb && opt_rocksdb_datadir != nullptr &&

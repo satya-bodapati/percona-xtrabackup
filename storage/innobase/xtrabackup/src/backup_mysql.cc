@@ -2024,6 +2024,22 @@ void write_history_record(MYSQL *connection, MYSQL *history) {
   free(server_version);
 }
 
+/** Quote a value for an option file, so that # and ; in it do not start a
+comment.
+@param[in]  value  value
+@return the value in double quotes, with backslashes and quotes escaped */
+static std::string snapshot_cnf_quote(const std::string &value) {
+  std::string out = "\"";
+  for (char c : value) {
+    if (c == '\\' || c == '"') {
+      out += '\\';
+    }
+    out += c;
+  }
+  out += "\"";
+  return out;
+}
+
 bool write_backup_config_file() {
   std::ostringstream s;
 
@@ -2036,7 +2052,10 @@ bool write_backup_config_file() {
     << "innodb_data_file_path=" << innobase_data_file_path << "\n"
     << "innodb_log_file_size=" << innobase_log_file_size << "\n"
     << "innodb_page_size=" << srv_page_size << "\n"
-    << "innodb_undo_directory=" << srv_undo_dir << "\n"
+    << "innodb_undo_directory="
+    << (xb_snapshot_backup() ? snapshot_cnf_quote(xb_snapshot_undo_dir_rel)
+                             : std::string(srv_undo_dir))
+    << "\n"
     << "innodb_undo_tablespaces=" << srv_undo_tablespaces << "\n"
     << "server_id=" << server_id << "\n"
     << "innodb_log_checksums=" << (srv_log_checksums ? "ON" : "OFF") << "\n"
@@ -2064,7 +2083,11 @@ bool write_backup_config_file() {
   /* --prepare of a snapshot backup repairs torn pages from the doublewrite
   files, and must know where the server kept them. */
   if (xb_snapshot_backup()) {
-    s << "innodb_doublewrite_dir=" << xb_snapshot_doublewrite_dir_rel << "\n";
+    /* The server puts a # in front of a relative doublewrite directory,
+    and a # starts a comment in an option file unless the value is
+    quoted. */
+    s << "innodb_doublewrite_dir="
+      << snapshot_cnf_quote(xb_snapshot_doublewrite_dir_rel) << "\n";
   }
 
   return backup_file_print("backup-my.cnf", s.str().c_str(), s.tellp());

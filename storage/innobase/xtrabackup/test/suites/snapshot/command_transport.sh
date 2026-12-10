@@ -213,7 +213,7 @@ grep -qx "snapshot_id = $snap_id" $topdir/stash_good/xtrabackup_info ||
     die "xtrabackup_info lacks snapshot_id"
 [ "`get_field $topdir/stash_good/xtrabackup_info uuid`" = "$uuid" ] ||
     die "The uuid in xtrabackup_info differs from backup_uuid"
-grep -qx "innodb_doublewrite_dir=\." $topdir/stash_good/backup-my.cnf ||
+grep -qx 'innodb_doublewrite_dir="\."' $topdir/stash_good/backup-my.cnf ||
     die "backup-my.cnf lacks innodb_doublewrite_dir"
 
 vlog "No command path is stored in the stash"

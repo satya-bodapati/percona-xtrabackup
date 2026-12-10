@@ -58,6 +58,12 @@ datadir; "." for the datadir itself. Set by the preflight checks and
 written to backup-my.cnf. */
 extern std::string xb_snapshot_doublewrite_dir_rel;
 
+/** innodb_undo_directory of the server, relative to the datadir; "." for
+the datadir itself. Set by the preflight checks and written to
+backup-my.cnf: the datadir restored from the snapshot keeps the undo
+tablespaces where the server had them. */
+extern std::string xb_snapshot_undo_dir_rel;
+
 /** Default of --snapshot-timeout, in seconds. */
 constexpr uint SNAPSHOT_TIMEOUT_DEFAULT = 300;
 

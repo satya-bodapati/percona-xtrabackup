@@ -64,11 +64,13 @@ function snapshot_take_simulated()
 ########################################################################
 # One client that inserts, updates and deletes in test.t1 and test.t2
 # until the stop file appears. It always finishes its current batch, so
-# no statement is still running once the client has been waited for.
+# no statement is still running once the client has been waited for. It
+# also ends when the test itself is gone: a client left behind by a failed
+# run would write to the server of the next run.
 ########################################################################
 function snapshot_load_client()
 {
-    while [ ! -f $topdir/snapshot_load_stop ] ; do
+    while [ ! -f $topdir/snapshot_load_stop ] && kill -0 $$ 2>/dev/null ; do
         $MYSQL $MYSQL_ARGS test > /dev/null 2>&1 <<EOF
 INSERT INTO t1 (k, c) VALUES (FLOOR(RAND() * 1000), REPEAT('a', 150));
 INSERT INTO t2 (k, c) VALUES (FLOOR(RAND() * 1000), REPEAT('b', 150));
@@ -113,26 +115,23 @@ function snapshot_stop_load()
 }
 
 ########################################################################
-# Restore a keep-mode backup: combine a datadir image taken by the
-# snapshot with the stash, and prepare it. The image directory becomes a
-# datadir the server can start on.
+# Restore a snapshot backup the way a user does: the datadir image from the
+# snapshot, the stash in .pxb_stash/ inside it, then --prepare on the
+# image. The image directory becomes a datadir the server can start on.
 # $1 - datadir image from the snapshot
 # $2 - stash directory
+# rest - extra options of --prepare
 ########################################################################
 function snapshot_restore_keep()
 {
     local image=$1
     local stash=$2
+    shift 2
 
-    # Assembly by hand, until --prepare detects snapshot backups itself:
-    # drop what must not be used from the snapshot, then move the stash in.
-    rm -rf "${image:?}/#innodb_redo" "${image:?}/#innodb_temp"
-    rm -f "${image:?}"/ibtmp* "${image:?}/auto.cnf"
-    rm -f "${image:?}"/mysql-bin.*
-    cp -a $stash/. $image/
+    mkdir $image/.pxb_stash
+    cp -a $stash/. $image/.pxb_stash/
 
-    xtrabackup --prepare --target-dir=$image \
-               --debug=d,xb_snapshot_recover_torn_pages
+    xtrabackup --prepare --target-dir=$image "$@"
 }
 
 ########################################################################

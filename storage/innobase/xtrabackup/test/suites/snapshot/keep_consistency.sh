@@ -14,8 +14,6 @@
 . inc/common.sh
 . inc/snapshot_common.sh
 
-require_debug_pxb_version
-
 start_server
 snapshot_init
 
@@ -94,6 +92,20 @@ stop_server
 
 vlog "Restoring the snapshot and the stash"
 snapshot_restore_keep $topdir/snap $topdir/stash
+
+grep -q "Snapshot window check: redo copy starts at LSN" $OUTFILE ||
+    die "--prepare did not run the window check"
+[ ! -d $topdir/snap/.pxb_stash ] || die "The stash directory was not removed"
+[ -f $topdir/snap/xtrabackup_snapshot_info ] ||
+    die "xtrabackup_snapshot_info was not kept as a record"
+if ls $topdir/snap/#ib_*.dblwr 2>/dev/null ; then
+    die "Doublewrite files of the snapshot were not removed after --prepare"
+fi
+[ ! -f $topdir/snap/auto.cnf ] || die "auto.cnf of the snapshot was kept"
+[ "`ls $topdir/snap/mysql-bin.[0-9]* | wc -l`" = "1" ] ||
+    die "The restore does not have exactly the binary log of the stash"
+[ "`get_field $topdir/snap/xtrabackup_checkpoints backup_type`" = "full-prepared" ] ||
+    die "The restore is not marked as prepared"
 
 rm -rf "${MYSQLD_DATADIR:?}"
 mv $topdir/snap $MYSQLD_DATADIR

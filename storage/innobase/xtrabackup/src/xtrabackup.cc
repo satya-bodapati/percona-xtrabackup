@@ -2822,9 +2822,20 @@ static bool innodb_init_param(void) {
   because separate undo tablespaces are copied to the root backup
   directory. */
 
-  if (!srv_undo_dir || !xtrabackup_backup) {
+  if (!srv_undo_dir ||
+      (!xtrabackup_backup && !xb_snapshot_recover_torn_pages)) {
     my_free(srv_undo_dir);
     srv_undo_dir = my_strdup(PSI_NOT_INSTRUMENTED, ".", MYF(MY_FAE));
+  }
+
+  /* A datadir restored from a snapshot keeps the undo tablespaces where the
+  server had them; backup-my.cnf gives that directory relative to the
+  datadir. */
+  if (!xtrabackup_backup && xb_snapshot_recover_torn_pages &&
+      !xb_snapshot_dir_is_inside(srv_undo_dir)) {
+    xb::error() << "innodb_undo_directory '" << srv_undo_dir
+                << "' must be a path inside the target directory.";
+    goto error;
   }
 
   ut_ad(srv_undo_dir != nullptr);
@@ -7410,6 +7421,13 @@ static void xtrabackup_prepare_func(int argc, char **argv) {
   fil_node_t *node;
   fil_space_t *space;
   IORequest write_request(IORequest::WRITE);
+
+  /* A datadir restored from a snapshot is combined with its stash first.
+  After that it has the metadata files of a backup. */
+  if (!xb_snapshot_prepare(xtrabackup_real_target_dir)) {
+    exit(EXIT_FAILURE);
+  }
+
   read_metadata();
 
   /* prepare version check */
@@ -8705,6 +8723,18 @@ static void handle_options(int argc, char **argv, int *argc_client,
 
   if (prepare && target_dir) {
     snprintf(conf_file, sizeof(conf_file), "%s/backup-my.cnf", target_dir);
+
+    /* A datadir restored from a snapshot has its backup-my.cnf in the
+    stash until --prepare has assembled the two. */
+    MY_STAT stat_info;
+    if (!my_stat(conf_file, &stat_info, MYF(0))) {
+      char stash_conf[FN_REFLEN];
+      snprintf(stash_conf, sizeof(stash_conf), "%s/%s/backup-my.cnf",
+               target_dir, SNAPSHOT_STASH_DIR);
+      if (my_stat(stash_conf, &stat_info, MYF(0))) {
+        strcpy(conf_file, stash_conf);
+      }
+    }
   }
 
   if (load_defaults(conf_file, xb_server_default_groups, argc_server,
