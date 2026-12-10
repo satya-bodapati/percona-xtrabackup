@@ -86,6 +86,10 @@ ulong g_mode{Mode::ON};
 
 bool is_reduced_inited = false;
 
+#ifdef XTRABACKUP
+bool recv::xb_recover_torn_pages = false;
+#endif /* XTRABACKUP */
+
 const char *Mode::to_string(ulong mode) {
   switch (mode) {
     case OFF:
@@ -3152,7 +3156,7 @@ void recv::Pages::recover(fil_space_t *space) noexcept {
   given the control flow, we read the pages in anyway but don't recover
   from the pages we read in. */
 
-  if (!dblwr::is_enabled() || recv_sys->is_cloned_db) {
+  if (!dblwr::recv::is_recovery_enabled() || recv_sys->is_cloned_db) {
     return;
   }
 
@@ -3245,7 +3249,7 @@ void recv::Pages::reduced_recover(fil_space_t *space) noexcept {
 }
 
 const byte *recv::Pages::find(const page_id_t &page_id) const noexcept {
-  if (!dblwr::is_enabled()) {
+  if (!dblwr::recv::is_recovery_enabled()) {
     return nullptr;
   }
   using Matches = std::vector<const byte *, ut::allocator<const byte *>>;
@@ -3296,7 +3300,7 @@ bool recv::Pages::is_recovered(const page_id_t &page_id) const noexcept {
 
 void recv::Pages::add(page_no_t page_no, const byte *page,
                       uint32_t n_bytes) noexcept {
-  if (!dblwr::is_enabled()) {
+  if (!dblwr::recv::is_recovery_enabled()) {
     return;
   }
   /* Make a copy of the page contents. */
@@ -3310,7 +3314,7 @@ void recv::Pages::check_missing_tablespaces() const noexcept {
   /* For cloned database double write pages should be ignored. However,
   given the control flow, we read the pages in anyway but don't recover
   from the pages we read in. */
-  if (!dblwr::is_enabled()) {
+  if (!dblwr::recv::is_recovery_enabled()) {
     return;
   }
 
@@ -3352,7 +3356,7 @@ void recv::Pages::check_missing_tablespaces() const noexcept {
 dberr_t dblwr::recv::load(recv::Pages *pages) noexcept {
 #ifndef UNIV_HOTBACKUP
   /* For cloned database double write pages should be ignored. */
-  if (!dblwr::is_enabled()) {
+  if (!dblwr::recv::is_recovery_enabled()) {
     return DB_SUCCESS;
   }
 

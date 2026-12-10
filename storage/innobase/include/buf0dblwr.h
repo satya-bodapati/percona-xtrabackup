@@ -423,6 +423,26 @@ namespace recv {
 
 class Pages;
 
+#ifdef XTRABACKUP
+/** Set by xtrabackup --prepare of a snapshot backup. The data files of such
+a backup come from a storage snapshot and can hold torn pages, so the
+doublewrite pages are loaded and used to repair them, while the doublewrite
+mode itself stays OFF: prepare never writes to the doublewrite files. */
+extern bool xb_recover_torn_pages;
+#endif /* XTRABACKUP */
+
+/** Check if doublewrite pages are loaded and used to repair torn pages
+during recovery.
+@return true if recovery from the doublewrite files is enabled */
+inline bool is_recovery_enabled() {
+#ifdef XTRABACKUP
+  if (xb_recover_torn_pages) {
+    return true;
+  }
+#endif /* XTRABACKUP */
+  return is_enabled();
+}
+
 /** Create the recovery dblwr data structures
 @param[out]     pages           Pointer to newly created instance */
 void create(Pages *&pages) noexcept;

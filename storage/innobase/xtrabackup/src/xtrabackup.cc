@@ -117,6 +117,7 @@ Place, Suite 330, Boston, MA 02111-1307 USA
 #include "keyring_plugins.h"
 #include "read_filt.h"
 #include "redo_log.h"
+#include "snapshot_prepare.h"
 #include "space_map.h"
 #include "trx0purge.h"
 #include "utils.h"
@@ -793,6 +794,7 @@ enum options_xtrabackup {
   OPT_XTRA_REBUILD_THREADS,
   OPT_INNODB_CHECKSUM_ALGORITHM,
   OPT_INNODB_UNDO_DIRECTORY,
+  OPT_INNODB_DOUBLEWRITE_DIR,
   OPT_INNODB_DIRECTORIES,
   OPT_INNODB_TEMP_TABLESPACE_DIRECTORY,
   OPT_INNODB_UNDO_TABLESPACES,
@@ -1832,6 +1834,12 @@ Disable with --skip-innodb-checksums.",
      "Directory where undo tablespace files live, this path can be absolute.",
      &srv_undo_dir, &srv_undo_dir, 0, GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0,
      0, 0},
+    {"innodb_doublewrite_dir", OPT_INNODB_DOUBLEWRITE_DIR,
+     "Directory of the doublewrite files of a snapshot backup, relative to "
+     "the target directory. Written to backup-my.cnf by --backup in snapshot "
+     "mode and used by --prepare to repair torn pages.",
+     &xb_snapshot_doublewrite_dir, &xb_snapshot_doublewrite_dir, 0,
+     GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
     {"innodb_directories", OPT_INNODB_DIRECTORIES,
      "List of directories 'dir1;dir2;..;dirN' to scan for tablespace files. "
      "Default is to scan 'innodb-data-home-dir;innodb-undo-directory;datadir'",
@@ -2681,7 +2689,16 @@ static bool innodb_init_param(void) {
 
   srv_force_recovery = (ulint)innobase_force_recovery;
 
+  /* The doublewrite mode stays OFF for every operation: xtrabackup never
+  writes doublewrite files. A snapshot backup can hold torn pages; for its
+  --prepare, recovery loads the doublewrite files of the backup and repairs
+  the pages from them. */
   dblwr::g_mode = dblwr::Mode::OFF;
+
+  if (xtrabackup_prepare && xb_snapshot_recover_torn_pages &&
+      !xb_snapshot_dblwr_recovery_init()) {
+    goto error;
+  }
 
   if (!innobase_use_checksums) {
     srv_checksum_algorithm = SRV_CHECKSUM_ALGORITHM_NONE;
@@ -7392,6 +7409,9 @@ skip_check:
 
   if (xtrabackup_init_temp_log()) goto error_cleanup;
 
+  DBUG_EXECUTE_IF("xb_snapshot_recover_torn_pages",
+                  xb_snapshot_recover_torn_pages = true;);
+
   if (innodb_init_param()) {
     goto error_cleanup;
   }
@@ -7787,6 +7807,12 @@ skip_check:
   que_init();
 
   if (xtrabackup_close_temp_log(true)) exit(EXIT_FAILURE);
+
+  /* Redo is applied, so every torn page of a snapshot backup has been
+  repaired. The doublewrite files are of no use any more. */
+  if (xb_snapshot_recover_torn_pages && !xb_snapshot_dblwr_remove_files()) {
+    exit(EXIT_FAILURE);
+  }
 
   /* output to metadata file */
   {

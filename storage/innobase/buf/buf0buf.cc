@@ -5883,6 +5883,19 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict, IORequest *type,
                                   " You can use CHECK TABLE to scan"
                                   " your table for corruption. "
                                << FORCE_RECOVERY_MSG;
+
+#ifdef XTRABACKUP
+        /* --prepare of a snapshot backup: the doublewrite pass has already
+        run for this tablespace, so a page that is still corrupt has no good
+        copy. Redo cannot be applied to it; stop here, naming the page,
+        instead of waiting for it for ever. */
+        if (recv_recovery_is_on() && dblwr::recv::xb_recover_torn_pages) {
+          ib::fatal(UT_LOCATION_HERE)
+              << "Page " << bpage->id
+              << " of the snapshot backup is corrupt and has no valid copy"
+                 " in the doublewrite files. The backup cannot be prepared.";
+        }
+#endif /* XTRABACKUP */
       }
 
       if (srv_force_recovery < SRV_FORCE_IGNORE_CORRUPT) {

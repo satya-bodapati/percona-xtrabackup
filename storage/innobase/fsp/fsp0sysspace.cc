@@ -550,7 +550,19 @@ dberr_t SysTablespace::read_lsn_and_check_flags(lsn_t *flushed_lsn) {
   if (err != DB_SUCCESS) {
     return (err);
   }
-#endif
+#else
+  /* Ordinary backups hold no torn pages and no doublewrite files. The data
+  files of a snapshot backup can be torn, so --prepare loads the doublewrite
+  pages here, before the first page of the system tablespace is validated.
+  recv_sys does not exist when this runs during --backup. */
+  if (recv_sys != nullptr && dblwr::recv::xb_recover_torn_pages) {
+    err = recv_sys->dblwr->load();
+
+    if (err != DB_SUCCESS) {
+      return (err);
+    }
+  }
+#endif /* !XTRABACKUP */
   /* Check the contents of the first page of the first datafile. */
   err = it->validate_first_page(space_id(), flushed_lsn, false);
   if (err != DB_SUCCESS) {

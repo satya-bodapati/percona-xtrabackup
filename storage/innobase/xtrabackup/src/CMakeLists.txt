@@ -110,6 +110,7 @@ MYSQL_ADD_EXECUTABLE(xtrabackup
   space_map.cc
   redo_log_consumer.cc
   redo_log.cc
+  snapshot_prepare.cc
   ${CMAKE_SOURCE_DIR}/sql-common/client_authentication.cc
   )
 
