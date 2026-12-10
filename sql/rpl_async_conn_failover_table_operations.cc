@@ -27,7 +27,9 @@
 #include "sql/current_thd.h"
 #include "sql/handler.h"
 #include "sql/mysqld.h"
+#ifndef XTRABACKUP
 #include "sql/protobuf/generated/protobuf_lite/replication_asynchronous_connection_failover.pb.h"
+#endif /* !XTRABACKUP */
 #include "sql/rpl_async_conn_failover_configuration_propagation.h"
 #include "sql/rpl_async_conn_failover_table_operations.h"
 #include "sql/rpl_sys_key_access.h"
@@ -617,11 +619,13 @@ Rpl_async_conn_failover_table_operations::execute_handler_func_send(
       return std::make_tuple(true, str_stream.str());
     }
 
+#ifndef XTRABACKUP
     if (rpl_acf_configuration_handler->send_table_data(table_op)) {
       str_stream << "Error sending " << db_name << "." << table_name
                  << " table data to group replication members.";
       return std::make_tuple(true, str_stream.str());
     }
+#endif /* !XTRABACKUP */
   }
 
   return std::make_tuple(err_val, err_msg);
