@@ -2,7 +2,8 @@
 # Snapshot backups: what --prepare makes of the directory it is given.
 #  - a stash alone is refused, with an explanation;
 #  - a stash without xtrabackup_info is refused as incomplete;
-#  - a datadir that is older than the stash fails the window check;
+#  - a datadir that is older or newer than the stash fails the window
+#    check;
 #  - an interrupted assembly can be run again;
 #  - a prepared snapshot backup can be prepared again;
 #  - an ordinary backup is prepared as before.
@@ -32,6 +33,10 @@ xtrabackup --backup --snapshot --snapshot-command=$topdir/snap_cmd \
            $SNAPSHOT_STREAM > $topdir/stash.xbstream
 snapshot_extract_stash $topdir/stash.xbstream $topdir/stash
 record_db_state test
+
+vlog "An image taken after the backup, with later changes in it"
+$MYSQL $MYSQL_ARGS -e "INSERT INTO t1 (c) SELECT REPEAT('y', 100) FROM t1" test
+snapshot_take_simulated $topdir/late
 stop_server
 
 # Run a --prepare that must fail.
@@ -49,6 +54,13 @@ vlog "A stash alone"
 cp -a $topdir/stash $topdir/bare
 prepare_fails "Restore the volume from that snapshot first" \
               --target-dir=$topdir/bare
+
+vlog "A data directory that is newer than the stash"
+mkdir $topdir/late/.pxb_stash
+cp -a $topdir/stash/. $topdir/late/.pxb_stash/
+prepare_fails "The snapshot is newer than the stash" --target-dir=$topdir/late
+[ -d "$topdir/late/#innodb_redo" ] ||
+    die "A failed window check changed the data directory"
 
 vlog "An incomplete stash"
 cp -a $topdir/snap $topdir/incomplete

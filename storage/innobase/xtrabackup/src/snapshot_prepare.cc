@@ -284,10 +284,125 @@ static bool snapshot_redo_checkpoint_lsn(const std::string &redo_dir,
   return found;
 }
 
+/** One redo log file of a snapshot. */
+struct Snapshot_redo_file {
+  /** Path of the file. */
+  std::string path;
+  /** LSN of the first byte after the file header. */
+  lsn_t start_lsn;
+  /** LSN after the last byte of the file. */
+  lsn_t end_lsn;
+};
+
+/** Find the end of the valid redo in the redo log files of a snapshot: scan
+block by block from the checkpoint until a block is not full or is not the
+block that belongs at that LSN.
+@param[in]  redo_dir        the #innodb_redo directory of the snapshot
+@param[in]  checkpoint_lsn  where to start, from the checkpoint headers
+@param[out] end_lsn         LSN up to which the files hold valid redo
+@return false if the scan could not start */
+static bool snapshot_redo_end_lsn(const std::string &redo_dir,
+                                  lsn_t checkpoint_lsn, lsn_t *end_lsn) {
+  std::vector<std::string> entries;
+  if (!snapshot_list_dir(redo_dir, &entries)) {
+    return false;
+  }
+
+  static const std::regex redo_name{"#ib_redo[0-9]+"};
+  std::vector<Snapshot_redo_file> files;
+
+  for (const auto &name : entries) {
+    if (!std::regex_match(name, redo_name)) {
+      continue;
+    }
+    Snapshot_redo_file file;
+    file.path = redo_dir + "/" + name;
+
+    struct stat st;
+    byte header[OS_FILE_LOG_BLOCK_SIZE];
+    const int fd = open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      return false;
+    }
+    const bool ok =
+        fstat(fd, &st) == 0 && pread(fd, header, sizeof(header), 0) ==
+                                   static_cast<ssize_t>(sizeof(header));
+    close(fd);
+    if (!ok || st.st_size <= static_cast<off_t>(LOG_FILE_HDR_SIZE) ||
+        log_block_get_checksum(header) !=
+            log_block_calc_checksum_crc32(header)) {
+      continue;
+    }
+
+    file.start_lsn = mach_read_from_8(header + LOG_HEADER_START_LSN);
+    file.end_lsn = file.start_lsn + (st.st_size - LOG_FILE_HDR_SIZE);
+    files.push_back(file);
+  }
+
+  lsn_t block_lsn =
+      ut_uint64_align_down(checkpoint_lsn, OS_FILE_LOG_BLOCK_SIZE);
+  bool started = false;
+
+  while (true) {
+    const Snapshot_redo_file *file = nullptr;
+    for (const auto &f : files) {
+      if (f.start_lsn <= block_lsn && block_lsn < f.end_lsn) {
+        file = &f;
+        break;
+      }
+    }
+    if (file == nullptr) {
+      break;
+    }
+
+    const int fd = open(file->path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      break;
+    }
+
+    bool more = true;
+    while (more && block_lsn < file->end_lsn) {
+      byte block[OS_FILE_LOG_BLOCK_SIZE];
+      const off_t offset = LOG_FILE_HDR_SIZE + (block_lsn - file->start_lsn);
+
+      if (pread(fd, block, sizeof(block), offset) !=
+              static_cast<ssize_t>(sizeof(block)) ||
+          log_block_get_checksum(block) !=
+              log_block_calc_checksum_crc32(block) ||
+          log_block_get_hdr_no(block) !=
+              log_block_convert_lsn_to_hdr_no(block_lsn)) {
+        /* Not written yet, or left over from an earlier use of the file. */
+        more = false;
+        break;
+      }
+
+      started = true;
+      const uint32_t data_len = log_block_get_data_len(block);
+      if (data_len < OS_FILE_LOG_BLOCK_SIZE) {
+        /* The last, partly filled block. */
+        block_lsn += data_len;
+        more = false;
+        break;
+      }
+      block_lsn += OS_FILE_LOG_BLOCK_SIZE;
+    }
+    close(fd);
+
+    if (!more) {
+      break;
+    }
+  }
+
+  *end_lsn = block_lsn;
+  return started;
+}
+
 /** The window check: the stash and the snapshot must belong together. The
 copied redo starts at from_lsn; if the snapshot's own checkpoint is before
 it, the pages of the snapshot are older than the first copied redo record
-and there is a gap that cannot be filled.
+and there is a gap that cannot be filled. And the redo of the snapshot must
+not reach past lsn_end, the consistency point: then the snapshot was taken
+after it, and its pages can hold changes that the backup must not have.
 @param[in]  target  datadir restored from the snapshot
 @param[in]  info    stash metadata
 @return false, after printing an error, if the check fails */
@@ -312,9 +427,15 @@ static bool snapshot_window_check(const std::string &target,
     return false;
   }
 
+  lsn_t redo_end_lsn = 0;
+  const bool have_end =
+      snapshot_redo_end_lsn(redo_dir, checkpoint_lsn, &redo_end_lsn);
+
   xb::info() << "Snapshot window check: redo copy starts at LSN "
              << info.from_lsn << ", the snapshot's checkpoint is at LSN "
-             << checkpoint_lsn << ", consistency point is LSN " << info.lsn_end;
+             << checkpoint_lsn << ", the snapshot's redo ends at LSN "
+             << (have_end ? std::to_string(redo_end_lsn) : "(unknown)")
+             << ", consistency point is LSN " << info.lsn_end;
 
   if (info.from_lsn > checkpoint_lsn) {
     xb::error() << "The snapshot is older than the stash: its checkpoint LSN "
@@ -322,6 +443,22 @@ static bool snapshot_window_check(const std::string &target,
                 << " at which the redo copy of backup " << info.backup_uuid
                 << " starts. The redo between them is missing. This data "
                    "directory was not restored from snapshot '"
+                << info.snapshot_id << "'.";
+    return false;
+  }
+
+  if (!have_end) {
+    xb::warn() << "Could not find the end of the redo in '" << redo_dir
+               << "'. Cannot check that the snapshot was taken before the "
+                  "consistency point of the backup.";
+  } else if (redo_end_lsn > info.lsn_end) {
+    xb::error() << "The snapshot is newer than the stash: its redo reaches "
+                   "LSN "
+                << redo_end_lsn << ", past the consistency point LSN "
+                << info.lsn_end << " of backup " << info.backup_uuid
+                << ". The snapshot was taken after xtrabackup was told it "
+                   "was done, or this data directory was not restored from "
+                   "snapshot '"
                 << info.snapshot_id << "'.";
     return false;
   }
