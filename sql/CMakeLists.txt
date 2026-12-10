@@ -117,7 +117,10 @@ ENDIF()
 
 ADD_DEFINITIONS(-DMYSQL_SERVER)
 ADD_SUBDIRECTORY(server_component)
-ADD_SUBDIRECTORY(protobuf)
+# xtrabackup is built without protobuf.
+IF(NOT WITH_XTRABACKUP)
+  ADD_SUBDIRECTORY(protobuf)
+ENDIF()
 
 SET(DD_SOURCES
   dd/collection.cc
@@ -971,7 +974,9 @@ TARGET_LINK_LIBRARIES(sql_main ${MYSQLD_STATIC_PLUGIN_LIBS}
 # sql/immutable_string.h uses
 # google::protobuf::io::CodedOutputStream::WriteVarint64ToArray
 # which may or may not be inlined.
-TARGET_LINK_LIBRARIES(sql_main ext::libprotobuf-lite)
+IF(NOT WITH_XTRABACKUP)
+  TARGET_LINK_LIBRARIES(sql_main ext::libprotobuf-lite)
+ENDIF()
 
 ADD_LIBRARY(sql_gis STATIC ${SQL_GIS_SOURCES})
 ADD_DEPENDENCIES(sql_gis GenServerSource)
@@ -1124,6 +1129,14 @@ SET (RPL_REPLICA_SRCS
   udf_service_impl.cc
   udf_service_util.cc
   )
+IF(WITH_XTRABACKUP)
+  # The only protobuf user. xtrabackup never creates the handler, so build
+  # a stub of it and leave protobuf out of the build.
+  LIST(REMOVE_ITEM RPL_REPLICA_SRCS
+    rpl_async_conn_failover_configuration_propagation.cc)
+  LIST(APPEND RPL_REPLICA_SRCS
+    ${CMAKE_SOURCE_DIR}/storage/innobase/xtrabackup/src/rpl_acf_stub.cc)
+ENDIF()
 ADD_STATIC_LIBRARY(rpl_replica ${RPL_REPLICA_SRCS}
   DEPENDENCIES GenError
   LINK_LIBRARIES binlog sql_main ${RPL_PROTOBUF_LITE_LIB}
