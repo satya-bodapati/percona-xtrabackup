@@ -44,12 +44,42 @@
 
 #include "my_compiler.h"
 
+#ifdef XTRABACKUP
+#include <cstdio>
+
+#include "my_dbug.h"
+
+/* xtrabackup is built without protobuf. The only thing this header takes from
+it is the varint writer, used by the hash join and set operation iterators.
+xtrabackup links that code but does not execute queries, so declare the writer
+under the same name, to keep the code below unchanged, and abort if it is ever
+called. */
+namespace google {
+namespace protobuf {
+namespace io {
+class CodedOutputStream {
+ public:
+  /** Placeholder for the protobuf varint writer. Aborts, in release builds
+  too: xtrabackup must never reach it.
+  @return never returns */
+  [[noreturn]] static uint8_t *WriteVarint64ToArray(uint64_t, uint8_t *) {
+    fprintf(stderr,
+            "xtrabackup: WriteVarint64ToArray() must not be called: "
+            "xtrabackup is built without protobuf\n");
+    my_abort();
+  }
+};
+}  // namespace io
+}  // namespace protobuf
+}  // namespace google
+#else
 MY_COMPILER_DIAGNOSTIC_PUSH()
 MY_COMPILER_GCC_DIAGNOSTIC_IGNORE("-Wsuggest-override")
 MY_COMPILER_CLANG_DIAGNOSTIC_IGNORE("-Wdeprecated-dynamic-exception-spec")
 MY_COMPILER_MSVC_DIAGNOSTIC_IGNORE(4251)
 #include <google/protobuf/io/coded_stream.h>
 MY_COMPILER_DIAGNOSTIC_POP()
+#endif /* XTRABACKUP */
 
 #include "template_utils.h"
 
