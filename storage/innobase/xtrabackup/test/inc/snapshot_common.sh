@@ -170,8 +170,10 @@ SCRIPT
 
 ########################################################################
 # Save what is needed to bring a restore up to the state of the source:
-# the tables of the source as they are now, and its binary logs from the
-# position recorded in the stash. Call when no client is writing.
+# the tables of the source as they are now, and the statements of its
+# binary log from the position recorded in the stash. The binary log is
+# read through the server, which also works when it is encrypted. Call
+# when no client is writing.
 # $1 - stash directory
 # $2 - database to compare
 ########################################################################
@@ -179,7 +181,6 @@ function snapshot_record_source()
 {
     local stash=$1
     local db=$2
-    local f
 
     $MYSQL $MYSQL_ARGS -e "FLUSH BINARY LOGS"
     record_db_state $db
@@ -187,17 +188,11 @@ function snapshot_record_source()
     SNAPSHOT_BINLOG_FILE=`awk '{print $1}' $stash/xtrabackup_binlog_info`
     SNAPSHOT_BINLOG_POS=`awk '{print $2}' $stash/xtrabackup_binlog_info`
     vlog "Recorded position: $SNAPSHOT_BINLOG_FILE:$SNAPSHOT_BINLOG_POS"
+    [ -n "$SNAPSHOT_BINLOG_POS" ] || die "The stash has no binary log position"
 
-    rm -rf $topdir/source_binlog
-    mkdir $topdir/source_binlog
-    SNAPSHOT_BINLOGS=""
-    for f in `ls $MYSQLD_DATADIR/mysql-bin.[0-9]* | sort` ; do
-        f=`basename $f`
-        if [[ $f > $SNAPSHOT_BINLOG_FILE || $f == $SNAPSHOT_BINLOG_FILE ]] ; then
-            cp $MYSQLD_DATADIR/$f $topdir/source_binlog/
-            SNAPSHOT_BINLOGS="$SNAPSHOT_BINLOGS $topdir/source_binlog/$f"
-        fi
-    done
+    run_cmd mysqlbinlog $MYSQL_ARGS --read-from-remote-server --to-last-log \
+            --start-position=$SNAPSHOT_BINLOG_POS $SNAPSHOT_BINLOG_FILE \
+            > $topdir/replay.sql
 }
 
 ########################################################################
@@ -208,8 +203,6 @@ function snapshot_record_source()
 ########################################################################
 function snapshot_replay_and_verify()
 {
-    run_cmd mysqlbinlog --start-position=$SNAPSHOT_BINLOG_POS \
-            $SNAPSHOT_BINLOGS > $topdir/replay.sql
     run_cmd $MYSQL $MYSQL_ARGS < $topdir/replay.sql
     verify_db_state $1
 }

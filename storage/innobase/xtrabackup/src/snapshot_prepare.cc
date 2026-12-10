@@ -367,8 +367,6 @@ static bool snapshot_redo_end_lsn(const std::string &redo_dir,
 
       if (pread(fd, block, sizeof(block), offset) !=
               static_cast<ssize_t>(sizeof(block)) ||
-          log_block_get_checksum(block) !=
-              log_block_calc_checksum_crc32(block) ||
           log_block_get_hdr_no(block) !=
               log_block_convert_lsn_to_hdr_no(block_lsn)) {
         /* Not written yet, or left over from an earlier use of the file. */
@@ -376,8 +374,22 @@ static bool snapshot_redo_end_lsn(const std::string &redo_dir,
         break;
       }
 
+      /* Of an encrypted block only the header is readable without the key:
+      the checksum is in the encrypted part. The block number in the header
+      is then the only test; a block left from an earlier use of the file
+      has another number. */
+      const bool encrypted = log_block_get_encrypt_bit(block);
+      const uint32_t data_len =
+          log_block_get_data_len(block) & ~LOG_BLOCK_ENCRYPT_BIT_MASK;
+
+      if (data_len < LOG_BLOCK_HDR_SIZE || data_len > OS_FILE_LOG_BLOCK_SIZE ||
+          (!encrypted && log_block_get_checksum(block) !=
+                             log_block_calc_checksum_crc32(block))) {
+        more = false;
+        break;
+      }
+
       started = true;
-      const uint32_t data_len = log_block_get_data_len(block);
       if (data_len < OS_FILE_LOG_BLOCK_SIZE) {
         /* The last, partly filled block. */
         block_lsn += data_len;
