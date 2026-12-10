@@ -182,6 +182,15 @@ was taken, the snapshot stays, and is yours to delete; it carries the
     $ xbcloud get ... backup1 | xbstream -x -C /var/lib/mysql/.pxb_stash
     ```
 
+    If the stash was taken with `--encrypt` or `--compress`, unpack it
+    there before the next step; `--prepare` refuses a stash that still
+    holds encrypted or compressed files.
+
+    ```
+    $ xtrabackup --decrypt=AES256 --encrypt-key=... --decompress \
+        --remove-original --target-dir=/var/lib/mysql/.pxb_stash
+    ```
+
 3. Prepare the data directory.
 
     ```
@@ -204,8 +213,10 @@ again.
 
 Prepare does not run any program and reads no command from the backup.
 
-For a server with encrypted tables, `--prepare` needs access to the same
-keyring that the running server used.
+For a server with encrypted tables or an encrypted redo log, `--prepare`
+needs access to the same keyring that the running server used, given with
+the usual keyring options. A transition key cannot be used. If `--prepare`
+fails because the keyring is not available, run it again with the keyring.
 
 The restored server has one binary log, the one in the stash, and starts at
 the position recorded in `xtrabackup_binlog_info`. It gets a new

@@ -674,6 +674,35 @@ static bool snapshot_assemble(const std::string &target,
   return snapshot_remove(stash);
 }
 
+/** Look for a file in the stash that xtrabackup wrote compressed or
+encrypted. Such a stash must be decrypted and decompressed before it is
+moved into the data directory: --prepare cannot read these files, and
+would find that out only after the files of the snapshot were deleted.
+@param[in]  dir    directory to search, with its subdirectories
+@param[out] found  path of the first such file
+@return true if there is one */
+static bool snapshot_find_packed(const std::string &dir, std::string *found) {
+  std::vector<std::string> entries;
+  if (!snapshot_list_dir(dir, &entries)) {
+    return false;
+  }
+
+  static const std::regex packed{".*\\.(xbcrypt|zst|lz4|qp)"};
+
+  for (const auto &name : entries) {
+    const std::string path = dir + "/" + name;
+    if (snapshot_is_dir(path)) {
+      if (snapshot_find_packed(path, found)) {
+        return true;
+      }
+    } else if (std::regex_match(name, packed)) {
+      *found = path;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool xb_snapshot_prepare(const char *target_dir) {
   const std::string target = target_dir;
   const std::string stash = target + "/" + SNAPSHOT_STASH_DIR;
@@ -687,6 +716,17 @@ bool xb_snapshot_prepare(const char *target_dir) {
     /* A datadir restored from a snapshot, with the stash beside it. If an
     earlier run was interrupted while moving the stash, the metadata may
     already be in the datadir. */
+    /* Before anything else: the metadata can be encrypted too. */
+    std::string packed;
+    if (snapshot_find_packed(stash, &packed)) {
+      xb::error() << "The stash holds the compressed or encrypted file '"
+                  << packed
+                  << "'. Run xtrabackup --decrypt and --decompress with "
+                     "--remove-original and --target-dir="
+                  << stash << " first.";
+      return false;
+    }
+
     const bool info_moved = !snapshot_exists(stash_info);
     if (info_moved && !snapshot_exists(target_info)) {
       xb::error() << "'" << stash << "' has no " << XTRABACKUP_SNAPSHOT_INFO
