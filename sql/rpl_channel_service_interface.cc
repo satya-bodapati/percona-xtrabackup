@@ -1459,31 +1459,50 @@ bool unset_source_connection_auto_failover_on_all_channels() {
 
 void reload_failover_channels_status() {
   DBUG_TRACE;
+#ifndef XTRABACKUP
   channel_map.rdlock();
   rpl_acf_configuration_handler->reload_failover_channels_status();
   channel_map.unlock();
+#endif /* !XTRABACKUP */
 }
 
 bool get_replication_failover_channels_configuration(
     std::string &serialized_configuration) {
   DBUG_TRACE;
+#ifdef XTRABACKUP
+  /* xtrabackup is built without the failover configuration handler */
+  (void)serialized_configuration;
+  return true;
+#else
   return rpl_acf_configuration_handler->get_configuration(
       serialized_configuration);
+#endif /* XTRABACKUP */
 }
 
 bool set_replication_failover_channels_configuration(
     const std::vector<std::string>
         &exchanged_replication_failover_channels_serialized_configuration) {
   DBUG_TRACE;
+#ifdef XTRABACKUP
+  /* xtrabackup is built without the failover configuration handler */
+  (void)exchanged_replication_failover_channels_serialized_configuration;
+  return true;
+#else
   channel_map.wrlock();
   bool error = rpl_acf_configuration_handler->set_configuration(
       exchanged_replication_failover_channels_serialized_configuration);
   channel_map.unlock();
   return error;
+#endif /* XTRABACKUP */
 }
 
 bool force_my_replication_failover_channels_configuration_on_all_members() {
   DBUG_TRACE;
+#ifdef XTRABACKUP
+  /* xtrabackup is built without the failover configuration handler */
+  return true;
+#else
   return rpl_acf_configuration_handler
       ->force_my_replication_failover_channels_configuration_on_all_members();
+#endif /* XTRABACKUP */
 }

@@ -91,7 +91,7 @@ mkdir debug
 %if 0%{?enable_fipsmode}
   -DPROBUILD=1 \
 %endif
-  -DINSTALL_PLUGINDIR="%{_lib}/xtrabackup/plugin" -DFORCE_INSOURCE_BUILD=1 -DWITH_ZLIB=bundled -DWITH_ZSTD=bundled -DWITH_PROTOBUF=bundled
+  -DINSTALL_PLUGINDIR="%{_lib}/xtrabackup/plugin" -DFORCE_INSOURCE_BUILD=1 -DWITH_ZLIB=bundled -DWITH_ZSTD=bundled
   make %{?_smp_mflags}
   cd ..
   ls -la debug
@@ -104,7 +104,7 @@ mkdir debug
 %if 0%{?enable_fipsmode}
   -DPROBUILD=1 \
 %endif
-  -DINSTALL_PLUGINDIR="%{_lib}/xtrabackup/plugin" -DFORCE_INSOURCE_BUILD=1 -DWITH_ZLIB=bundled -DWITH_ZSTD=bundled -DWITH_PROTOBUF=bundled
+  -DINSTALL_PLUGINDIR="%{_lib}/xtrabackup/plugin" -DFORCE_INSOURCE_BUILD=1 -DWITH_ZLIB=bundled -DWITH_ZSTD=bundled
 #
 make %{?_smp_mflags}
 #
@@ -114,7 +114,6 @@ make %{?_smp_mflags}
 rm -rf $RPM_BUILD_ROOT
 make install DESTDIR=$RPM_BUILD_ROOT
 cp -v debug/bin/xtrabackup $RPM_BUILD_ROOT/%{_bindir}/xtrabackup-debug
-patchelf --debug --set-rpath '$ORIGIN/../lib/private' $RPM_BUILD_ROOT/%{_bindir}/xtrabackup-debug
 rm -rf $RPM_BUILD_ROOT/%{_libdir}/libmysqlservices.a
 rm -rf $RPM_BUILD_ROOT/usr/lib/libmysqlservices.a
 rm -rf $RPM_BUILD_ROOT/usr/docs/INFO_SRC
@@ -147,9 +146,7 @@ rm -rf $RPM_BUILD_ROOT
 %{_bindir}/xbcrypt
 %{_bindir}/xbcloud
 %{_bindir}/xbcloud_osenv
-/usr/lib/private/libprotobuf*
 /usr/lib/private/icudt73l
-/usr/lib/private/libabsl_*
 %{_libdir}/xtrabackup/plugin/component_keyring_vault.so
 %{_libdir}/xtrabackup/plugin/component_keyring_file.so
 %{_libdir}/xtrabackup/plugin/component_keyring_kms.so

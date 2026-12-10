@@ -44,12 +44,39 @@
 
 #include "my_compiler.h"
 
+#ifdef XTRABACKUP
+/* xtrabackup is built without protobuf. The only thing this header takes from
+it is the varint writer, so provide it under the same name and keep the code
+below unchanged. */
+namespace google {
+namespace protobuf {
+namespace io {
+class CodedOutputStream {
+ public:
+  /** Write a value as a base 128 varint, least significant group first.
+  @param[in]   value   value to encode
+  @param[out]  target  buffer with room for at least 10 bytes
+  @return pointer to one byte past the last byte written */
+  static uint8_t *WriteVarint64ToArray(uint64_t value, uint8_t *target) {
+    while (value >= 0x80) {
+      *target++ = static_cast<uint8_t>(value | 0x80);
+      value >>= 7;
+    }
+    *target++ = static_cast<uint8_t>(value);
+    return target;
+  }
+};
+}  // namespace io
+}  // namespace protobuf
+}  // namespace google
+#else
 MY_COMPILER_DIAGNOSTIC_PUSH()
 MY_COMPILER_GCC_DIAGNOSTIC_IGNORE("-Wsuggest-override")
 MY_COMPILER_CLANG_DIAGNOSTIC_IGNORE("-Wdeprecated-dynamic-exception-spec")
 MY_COMPILER_MSVC_DIAGNOSTIC_IGNORE(4251)
 #include <google/protobuf/io/coded_stream.h>
 MY_COMPILER_DIAGNOSTIC_POP()
+#endif /* XTRABACKUP */
 
 #include "template_utils.h"
 

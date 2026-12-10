@@ -8581,10 +8581,12 @@ static int init_server_components() {
 #endif
     locked_in_memory = false;
 
+#ifndef XTRABACKUP
   rpl_acf_configuration_handler = new Rpl_acf_configuration_handler();
   if (rpl_acf_configuration_handler->init()) {
     unireg_abort(MYSQLD_ABORT_EXIT);
   }
+#endif /* !XTRABACKUP */
   rpl_source_io_monitor = new Source_IO_monitor();
   udf_load_service.init();
 
