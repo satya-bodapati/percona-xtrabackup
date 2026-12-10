@@ -27,7 +27,9 @@
 #include "sql/current_thd.h"
 #include "sql/handler.h"
 #include "sql/mysqld.h"
+#ifndef XTRABACKUP
 #include "sql/protobuf/generated/protobuf_lite/replication_asynchronous_connection_failover.pb.h"
+#endif /* !XTRABACKUP */
 #include "sql/rpl_async_conn_failover_configuration_propagation.h"
 #include "sql/rpl_async_conn_failover_table_operations.h"
 #include "sql/rpl_sys_key_access.h"
