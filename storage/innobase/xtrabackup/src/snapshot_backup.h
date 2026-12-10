@@ -1,0 +1,89 @@
+/******************************************************
+Copyright (c) 2026 Percona LLC and/or its affiliates.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; version 2 of the License.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program; if not, write to the Free Software
+Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
+
+*******************************************************/
+
+#ifndef XTRABACKUP_SNAPSHOT_BACKUP_H
+#define XTRABACKUP_SNAPSHOT_BACKUP_H
+
+/** @file
+--backup in snapshot mode: the data files are not copied. xtrabackup hands
+off to an external party that takes a storage snapshot of the data volume,
+then copies redo, binlog and metadata up to the consistency point into a
+small backup directory, the stash. */
+
+#include <string>
+
+/** Value of --snapshot-mode. */
+enum snapshot_mode_t {
+  /** Not a snapshot backup. */
+  SNAPSHOT_MODE_NONE = 0,
+  /** The data stays in the snapshot; the backup is snapshot plus stash. */
+  SNAPSHOT_MODE_KEEP,
+  /** xtrabackup copies the data files out of the snapshot. */
+  SNAPSHOT_MODE_EXPORT
+};
+
+/** --snapshot-mode; SNAPSHOT_MODE_NONE when not given. */
+extern snapshot_mode_t opt_snapshot_mode;
+/** --snapshot-control-fd: inherited socket for the hand-off; -1 when not
+given. */
+extern int opt_snapshot_control_fd;
+/** --snapshot-command: program run at the hand-off. */
+extern char *opt_snapshot_command;
+/** --snapshot-timeout: seconds to wait in the hand-off. */
+extern uint opt_snapshot_timeout;
+/** --snapshot-mount-command: prints where the snapshot's datadir is
+readable. */
+extern char *opt_snapshot_mount_command;
+/** --snapshot-delete-command: run after a verified export. */
+extern char *opt_snapshot_delete_command;
+/** --snapshot-wait-command: returns when the snapshot is complete. */
+extern char *opt_snapshot_wait_command;
+
+/** Default of --snapshot-timeout, in seconds. */
+constexpr uint SNAPSHOT_TIMEOUT_DEFAULT = 300;
+
+/** Parse the argument of --snapshot-mode.
+@param[in]  argument  option value
+@param[out] mode      parsed mode
+@return false if the value is not a known mode */
+[[nodiscard]] bool xb_snapshot_parse_mode(const char *argument,
+                                          snapshot_mode_t *mode);
+
+/** @return the name of a snapshot mode as used on the command line */
+const char *xb_snapshot_mode_name(snapshot_mode_t mode);
+
+/** Check a command given to one of the --snapshot-*-command options: the
+path must be absolute and name an existing regular file that the current
+user can execute.
+@param[in]  option  option name without dashes, for the message
+@param[in]  path    option value
+@return false, after printing an error, if the command is not usable */
+[[nodiscard]] bool xb_snapshot_check_command(const char *option,
+                                             const char *path);
+
+/** Refuse snapshot commands that come from a config file which is group or
+world writable: whoever can write that file would choose the program that
+xtrabackup runs.
+@param[in]  argc    original argument count of the process
+@param[in]  argv    original arguments of the process
+@param[in]  groups  option groups xtrabackup reads client options from
+@return false, after printing an error, if such a file sets a command */
+[[nodiscard]] bool xb_snapshot_check_command_sources(int argc, char **argv,
+                                                     const char **groups);
+
+#endif /* XTRABACKUP_SNAPSHOT_BACKUP_H */

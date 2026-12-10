@@ -117,6 +117,7 @@ Place, Suite 330, Boston, MA 02111-1307 USA
 #include "keyring_plugins.h"
 #include "read_filt.h"
 #include "redo_log.h"
+#include "snapshot_backup.h"
 #include "snapshot_prepare.h"
 #include "space_map.h"
 #include "trx0purge.h"
@@ -820,6 +821,13 @@ enum options_xtrabackup {
   OPT_LOCK_DDL,
   OPT_LOCK_DDL_TIMEOUT,
   OPT_LOCK_DDL_PER_TABLE,
+  OPT_SNAPSHOT_MODE,
+  OPT_SNAPSHOT_CONTROL_FD,
+  OPT_SNAPSHOT_COMMAND,
+  OPT_SNAPSHOT_TIMEOUT,
+  OPT_SNAPSHOT_MOUNT_COMMAND,
+  OPT_SNAPSHOT_DELETE_COMMAND,
+  OPT_SNAPSHOT_WAIT_COMMAND,
   OPT_BACKUP_LOCK_TIMEOUT,
   OPT_BACKUP_LOCK_RETRY,
   OPT_DUMP_INNODB_BUFFER,
@@ -1225,6 +1233,58 @@ struct my_option xb_client_options[] = {
      "the backup.",
      (uchar *)&opt_lock_ddl_timeout, (uchar *)&opt_lock_ddl_timeout, 0,
      GET_UINT, REQUIRED_ARG, 31536000, 1, 31536000, 0, 1, 0},
+
+    {"snapshot-mode", OPT_SNAPSHOT_MODE,
+     "Take a snapshot backup: do not copy the data files; hand off to an "
+     "external party that takes a storage snapshot of the data volume, then "
+     "copy redo, binary log and metadata up to the consistency point. "
+     "Possible values are: keep - the data stays in the snapshot, the backup "
+     "is the snapshot plus the files xtrabackup writes; export - xtrabackup "
+     "copies the data files out of the snapshot. There is no default. "
+     "Requires --snapshot-control-fd or --snapshot-command.",
+     0, 0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+
+    {"snapshot-control-fd", OPT_SNAPSHOT_CONTROL_FD,
+     "File descriptor of an inherited, connected stream socket on which "
+     "xtrabackup announces that it is ready for the snapshot and reads the "
+     "snapshot ID.",
+     (uchar *)&opt_snapshot_control_fd, (uchar *)&opt_snapshot_control_fd, 0,
+     GET_INT, REQUIRED_ARG, -1, -1, INT_MAX, 0, 0, 0},
+
+    {"snapshot-command", OPT_SNAPSHOT_COMMAND,
+     "Absolute path of a program that xtrabackup runs, without arguments, "
+     "when it is ready for the snapshot. The program takes the snapshot and "
+     "prints the snapshot ID as its last line of output.",
+     (uchar *)&opt_snapshot_command, (uchar *)&opt_snapshot_command, 0, GET_STR,
+     REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+
+    {"snapshot-timeout", OPT_SNAPSHOT_TIMEOUT,
+     "Maximum time in seconds that xtrabackup waits for the snapshot. DDL is "
+     "blocked on the server during the wait.",
+     (uchar *)&opt_snapshot_timeout, (uchar *)&opt_snapshot_timeout, 0,
+     GET_UINT, REQUIRED_ARG, SNAPSHOT_TIMEOUT_DEFAULT, 1, 31536000, 0, 1, 0},
+
+    {"snapshot-mount-command", OPT_SNAPSHOT_MOUNT_COMMAND,
+     "With --snapshot-mode=export and --snapshot-command: absolute path of a "
+     "program that prints the path where the data directory of the snapshot "
+     "can be read.",
+     (uchar *)&opt_snapshot_mount_command, (uchar *)&opt_snapshot_mount_command,
+     0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+
+    {"snapshot-delete-command", OPT_SNAPSHOT_DELETE_COMMAND,
+     "With --snapshot-mode=export and --snapshot-command: absolute path of a "
+     "program that is run after the data files have been copied out of the "
+     "snapshot.",
+     (uchar *)&opt_snapshot_delete_command,
+     (uchar *)&opt_snapshot_delete_command, 0, GET_STR, REQUIRED_ARG, 0, 0, 0,
+     0, 0, 0},
+
+    {"snapshot-wait-command", OPT_SNAPSHOT_WAIT_COMMAND,
+     "With --snapshot-mode=keep and --snapshot-command: absolute path of a "
+     "program that returns when the storage provider reports the snapshot "
+     "complete.",
+     (uchar *)&opt_snapshot_wait_command, (uchar *)&opt_snapshot_wait_command,
+     0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
 
     {"lock-ddl-per-table", OPT_LOCK_DDL_PER_TABLE,
      "Lock DDL for each table "
@@ -2296,6 +2356,14 @@ bool xb_get_one_option(int optid, const struct my_option *opt, char *argument) {
     case OPT_HISTORY_SSL_MODE:
       opt_history_ssl_mode =
           find_type_or_exit(argument, &ssl_mode_typelib, opt->name);
+      break;
+    case OPT_SNAPSHOT_MODE:
+      if (!xb_snapshot_parse_mode(argument, &opt_snapshot_mode)) {
+        xb::error() << "Invalid --snapshot-mode argument: "
+                    << (argument ? argument : "")
+                    << ". Possible values are keep and export.";
+        return 1;
+      }
       break;
     case OPT_LOCK_DDL:
       if (argument == NULL || strcasecmp(argument, "on") == 0 ||
@@ -7988,6 +8056,119 @@ static bool check_renamed_options() {
   return (true);
 }
 
+/** Check the --snapshot-* options of --backup against each other and
+against the options that a snapshot backup cannot be combined with.
+@return false, after printing an error, if the combination is refused */
+static bool xb_snapshot_validate_options() {
+  static const char *const other_options[] = {
+      "snapshot-control-fd",     "snapshot-command",
+      "snapshot-timeout",        "snapshot-mount-command",
+      "snapshot-delete-command", "snapshot-wait-command"};
+
+  if (opt_snapshot_mode == SNAPSHOT_MODE_NONE) {
+    for (const char *option : other_options) {
+      if (check_if_param_set(option)) {
+        xb::error() << "--" << option << " requires --snapshot-mode.";
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const bool have_fd = check_if_param_set("snapshot-control-fd");
+  const bool have_command = opt_snapshot_command != nullptr;
+
+  if (have_fd && have_command) {
+    xb::error() << "--snapshot-control-fd and --snapshot-command are "
+                   "mutually exclusive.";
+    return false;
+  }
+  if (!have_fd && !have_command) {
+    xb::error() << "--snapshot-mode requires --snapshot-control-fd or "
+                   "--snapshot-command.";
+    return false;
+  }
+
+  const struct {
+    const char *name;
+    const char *value;
+  } commands[] = {{"snapshot-command", opt_snapshot_command},
+                  {"snapshot-mount-command", opt_snapshot_mount_command},
+                  {"snapshot-delete-command", opt_snapshot_delete_command},
+                  {"snapshot-wait-command", opt_snapshot_wait_command}};
+
+  if (have_fd) {
+    if (opt_snapshot_control_fd < 0) {
+      xb::error() << "--snapshot-control-fd must be a file descriptor "
+                     "number, got "
+                  << opt_snapshot_control_fd << ".";
+      return false;
+    }
+    for (const auto &command : commands) {
+      if (command.value != nullptr) {
+        xb::error() << "--" << command.name
+                    << " cannot be used with --snapshot-control-fd.";
+        return false;
+      }
+    }
+  }
+
+  /* Options that a snapshot backup cannot be combined with. */
+  const struct {
+    bool set;
+    const char *name;
+  } refused[] = {
+      {check_if_param_set("incremental-lsn"), "--incremental-lsn"},
+      {check_if_param_set("incremental-basedir"), "--incremental-basedir"},
+      {check_if_param_set("incremental-dir"), "--incremental-dir"},
+      {check_if_param_set("incremental-force-scan"),
+       "--incremental-force-scan"},
+      {check_if_param_set("incremental-history-name"),
+       "--incremental-history-name"},
+      {check_if_param_set("incremental-history-uuid"),
+       "--incremental-history-uuid"},
+      {opt_page_tracking, "--page-tracking"},
+      {opt_no_lock, "--no-lock"},
+      {opt_rsync, "--rsync"},
+      {xtrabackup_tables != nullptr, "--tables"},
+      {xtrabackup_tables_file != nullptr, "--tables-file"},
+      {xtrabackup_tables_exclude != nullptr, "--tables-exclude"},
+      {xtrabackup_databases != nullptr, "--databases"},
+      {xtrabackup_databases_file != nullptr, "--databases-file"},
+      {xtrabackup_databases_exclude != nullptr, "--databases-exclude"},
+      {opt_transition_key != nullptr || tty_transition_key, "--transition-key"},
+      {opt_generate_transition_key, "--generate-transition-key"},
+  };
+
+  for (const auto &option : refused) {
+    if (option.set) {
+      xb::error() << option.name << " cannot be used with --snapshot-mode.";
+      return false;
+    }
+  }
+
+  /* The DDL lock must be held from before the snapshot until the
+  consistency point. */
+  if (opt_lock_ddl != LOCK_DDL_ON || opt_no_backup_locks) {
+    xb::error() << "--snapshot-mode requires --lock-ddl=ON.";
+    return false;
+  }
+
+  for (const auto &command : commands) {
+    if (command.value != nullptr &&
+        !xb_snapshot_check_command(command.name, command.value)) {
+      return false;
+    }
+  }
+
+  if (!xb_snapshot_check_command_sources(orig_argc, orig_argv,
+                                         xb_client_default_groups)) {
+    return false;
+  }
+
+  return true;
+}
+
 bool xb_init() {
   const char *mixed_options[4] = {NULL, NULL, NULL, NULL};
   int n_mixed_options;
@@ -8673,6 +8854,14 @@ int main(int argc, char **argv) {
 
   handle_options(argc, argv, &client_argc, &client_defaults, &server_argc,
                  &server_defaults);
+
+  /* The --snapshot-* options apply to --backup only. A config file that
+  sets them is also read for --prepare and --copy-back, where they are
+  ignored. Checked right after option parsing, before any other option is
+  acted on. */
+  if (xtrabackup_backup && !xb_snapshot_validate_options()) {
+    exit(EXIT_FAILURE);
+  }
 
   print_version();
 
