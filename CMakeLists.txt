@@ -1925,7 +1925,8 @@ IF(NOT WITHOUT_SERVER)
   MYSQL_CHECK_ICU()
 ENDIF()
 # Add protoc and libprotobuf
-IF(NOT WITHOUT_SERVER)
+# xtrabackup does not use protobuf: do not look for it, build it or link it.
+IF(NOT WITHOUT_SERVER AND NOT WITH_XTRABACKUP)
   MYSQL_CHECK_PROTOBUF()
   MYSQL_CHECK_PROTOBUF_DLLS()
 ENDIF()
@@ -2038,7 +2039,8 @@ IF(WITH_TIRPC STREQUAL "bundled")
   ADD_SUBDIRECTORY(extra/tirpc)
 ENDIF()
 
-IF(HAVE_ASAN AND MY_COMPILER_IS_CLANG AND WITH_PROTOBUF STREQUAL "bundled")
+IF(HAVE_ASAN AND MY_COMPILER_IS_CLANG AND WITH_PROTOBUF STREQUAL "bundled"
+    AND NOT WITH_XTRABACKUP)
   # This works for some clang versions, see:
   # https://github.com/google/sanitizers/issues/1017
   #
@@ -2060,7 +2062,7 @@ ENDIF()
 IF(WITH_PROTOBUF STREQUAL "bundled" OR WITH_FIDO STREQUAL "bundled")
   # Protobuf library is a target, installed to <root>/${INSTALL_PRIV_LIBDIR}
   # INSTALL_RPATH must be set for all binaries linking with libprotobuf.
-  IF(WITH_PROTOBUF STREQUAL "bundled")
+  IF(WITH_PROTOBUF STREQUAL "bundled" AND NOT WITH_XTRABACKUP)
     SET(UNIX_INSTALL_RPATH_ORIGIN_PRIV_LIBDIR 1)
     ADD_SUBDIRECTORY(extra/abseil)
     ADD_SUBDIRECTORY(extra/protobuf)

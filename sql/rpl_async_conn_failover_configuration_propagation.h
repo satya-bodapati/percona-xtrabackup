@@ -27,7 +27,17 @@
 #include <map>
 #include <string>
 #include <vector>
+#ifdef XTRABACKUP
+/* xtrabackup is built without protobuf. It never creates the handler, so
+forward declarations of the message types are enough for the declarations
+below. */
+namespace protobuf_replication_asynchronous_connection_failover {
+class VariableStatusList;
+class SourceAndManagedAndStatusList;
+}  // namespace protobuf_replication_asynchronous_connection_failover
+#else
 #include "sql/protobuf/generated/protobuf_lite/replication_asynchronous_connection_failover.pb.h"
+#endif /* XTRABACKUP */
 #include "sql/rpl_sys_table_access.h"
 
 /**
