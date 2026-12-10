@@ -196,6 +196,13 @@ A violation is a failure, never a truncation.
                                          const std::string &value,
                                          std::string *error);
 
+/** Check that a file descriptor can carry the hand-off: an open, connected
+stream socket.
+@param[in]  fd     file descriptor given with --snapshot-control-fd
+@param[out] error  what is wrong with it
+@return true if usable */
+[[nodiscard]] bool snapshot_control_fd_check(int fd, std::string *error);
+
 /** Check the path of a mounted snapshot: absolute, up to 4095 printable
 ASCII bytes.
 @param[in]  path  path as reported

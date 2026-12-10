@@ -21,6 +21,8 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -235,14 +237,29 @@ void Snapshot_handoff::fail(Snapshot_fail_reason reason,
 by the signal handler. */
 static volatile sig_atomic_t snapshot_child_pgid = 0;
 
+/** Control fd on which the signal handler reports the failure, -1 if
+none or if the final outcome has been sent. */
+static volatile sig_atomic_t snapshot_signal_fd = -1;
+
+/** The line the signal handler sends on the control fd. */
+static const char snapshot_signal_line[] =
+    "{\"v\":1,\"state\":\"failed\",\"reason\":\"aborted\","
+    "\"message\":\"xtrabackup was interrupted by a signal\"}\n";
+
 /** SIGTERM and SIGINT during a snapshot backup: same as an abort. Kill the
-process group of a running snapshot command and leave at once. The server
-releases the DDL lock and the RocksDB checkpoint when the connection drops.
-Only async-signal-safe calls are allowed here. */
+process group of a running snapshot command, tell the peer on the control
+fd and leave at once. The server releases the DDL lock and the RocksDB
+checkpoint when the connection drops. Only async-signal-safe calls are
+allowed here. */
 static void snapshot_signal_handler(int) {
   const pid_t pgid = snapshot_child_pgid;
   if (pgid > 0) {
     kill(-pgid, SIGKILL);
+  }
+  const int fd = snapshot_signal_fd;
+  if (fd >= 0) {
+    send(fd, snapshot_signal_line, sizeof(snapshot_signal_line) - 1,
+         MSG_NOSIGNAL | MSG_DONTWAIT);
   }
   _exit(EXIT_FAILURE);
 }
@@ -671,6 +688,293 @@ class Snapshot_transport_command : public Snapshot_transport {
   unsigned m_timeout{0};
 };
 
+/** Longest line on the control fd, in bytes, newline included. */
+static constexpr size_t SNAPSHOT_FD_LINE_MAX = 4096;
+
+bool snapshot_control_fd_check(int fd, std::string *error) {
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    *error = std::string("is not an open file descriptor: ") + strerror(errno);
+    return false;
+  }
+  if (!S_ISSOCK(st.st_mode)) {
+    *error = "is not a socket";
+    return false;
+  }
+
+  int type = 0;
+  socklen_t len = sizeof(type);
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) != 0 ||
+      type != SOCK_STREAM) {
+    *error = "is not a stream socket";
+    return false;
+  }
+
+  struct sockaddr_storage peer;
+  socklen_t peer_len = sizeof(peer);
+  if (getpeername(fd, reinterpret_cast<struct sockaddr *>(&peer), &peer_len) !=
+      0) {
+    *error = "is not a connected socket";
+    return false;
+  }
+  return true;
+}
+
+/** Quote a string for a JSON line.
+@param[in]  value  string
+@return the string in double quotes, with JSON escapes */
+static std::string snapshot_json_string(const std::string &value) {
+  std::string out = "\"";
+  for (unsigned char c : value) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
+  }
+  out += "\"";
+  return out;
+}
+
+/** Transport A: --snapshot-control-fd. The parent process, for example the
+sidecar of the Kubernetes operator, passes one end of a socketpair.
+xtrabackup writes JSON status lines on it and reads plain commands. It
+executes nothing that it reads. */
+class Snapshot_transport_fd : public Snapshot_transport {
+ public:
+  /** Constructor.
+  @param[in]  fd  connected stream socket, already validated */
+  explicit Snapshot_transport_fd(int fd) : m_fd(fd) {
+    const int flags = fcntl(m_fd, F_GETFD);
+    if (flags >= 0) {
+      fcntl(m_fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+    snapshot_signal_fd = m_fd;
+  }
+
+  const char *name() const override { return "control-fd"; }
+
+  bool handoff(const Handoff_info &info, Snapshot_result *out) override {
+    m_redo_failed = info.redo_failed;
+    m_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(info.timeout);
+
+    /* Step 1: ready */
+    std::string line = "{\"v\":1,\"state\":\"ready\",\"backup_id\":" +
+                       snapshot_json_string(info.backup_id) + ",\"mode\":" +
+                       snapshot_json_string(xb_snapshot_mode_name(info.mode)) +
+                       ",\"from_lsn\":" + std::to_string(info.from_lsn) +
+                       ",\"timeout\":" + std::to_string(info.timeout) + "}";
+    if (!send_line(line)) {
+      return false;
+    }
+
+    /* Steps 2 and 3: zero or more "meta key=value", then "done id" or
+    "abort". Nothing else is accepted in this state. */
+    while (true) {
+      if (!read_line(&line)) {
+        return false;
+      }
+
+      if (line == "abort") {
+        return fail(Snapshot_fail_reason::ABORTED, "the peer sent abort");
+      }
+
+      if (line.compare(0, 5, "meta ") == 0) {
+        const size_t eq = line.find('=', 5);
+        if (eq == std::string::npos) {
+          return fail(Snapshot_fail_reason::PROTOCOL,
+                      "malformed meta line on the control fd");
+        }
+        std::string error;
+        if (!snapshot_metadata_add(out, line.substr(5, eq - 5),
+                                   line.substr(eq + 1), &error)) {
+          return fail(Snapshot_fail_reason::PROTOCOL, error);
+        }
+        continue;
+      }
+
+      if (line.compare(0, 5, "done ") == 0) {
+        const std::string id = line.substr(5);
+        if (!snapshot_id_is_valid(id)) {
+          return fail(Snapshot_fail_reason::PROTOCOL,
+                      "invalid snapshot ID on the control fd");
+        }
+        out->snapshot_id = id;
+        break;
+      }
+
+      return fail(Snapshot_fail_reason::PROTOCOL,
+                  "unexpected line on the control fd while waiting for the "
+                  "snapshot");
+    }
+
+    /* Step 4: finishing */
+    return send_line("{\"v\":1,\"state\":\"finishing\",\"snapshot_id\":" +
+                     snapshot_json_string(out->snapshot_id) + "}");
+  }
+
+  bool mount(const Snapshot_result &, std::string *) override {
+    return fail(Snapshot_fail_reason::PROTOCOL,
+                "--snapshot-mode=export is not available with "
+                "--snapshot-control-fd");
+  }
+
+  void finish(bool ok, const Finish_info &info) override {
+    std::string line;
+
+    if (ok) {
+      line = "{\"v\":1,\"state\":\"done\",\"backup_id\":" +
+             snapshot_json_string(info.backup_id) +
+             ",\"snapshot_id\":" + snapshot_json_string(info.snapshot_id) +
+             ",\"lsn_end\":" + std::to_string(info.lsn_end) +
+             ",\"binlog_file\":" + snapshot_json_string(info.binlog_file) +
+             ",\"binlog_pos\":" + std::to_string(info.binlog_pos) +
+             ",\"gtid_executed\":" + snapshot_json_string(info.gtid_executed) +
+             "}";
+    } else {
+      line = "{\"v\":1,\"state\":\"failed\",\"reason\":" +
+             snapshot_json_string(snapshot_fail_reason_code(info.reason)) +
+             ",\"message\":" + snapshot_json_string(info.message) + "}";
+    }
+
+    /* The outcome is final: the signal handler must not report again. */
+    snapshot_signal_fd = -1;
+
+    /* Best effort: the peer may be gone, which is what failed in the first
+    place for some reasons. */
+    Snapshot_fail_reason reason = last_reason();
+    std::string message = last_message();
+    if (!send_line(line)) {
+      xb::warn() << "Could not report the outcome on the control fd: "
+                 << last_message();
+    }
+    fail(reason, message);
+  }
+
+ private:
+  /** Send one line. The newline is added here.
+  @param[in]  line  line without newline
+  @return false if the peer is gone */
+  bool send_line(const std::string &line) {
+    const std::string data = line + "\n";
+    size_t sent = 0;
+
+    while (sent < data.size()) {
+      const ssize_t n =
+          send(m_fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return fail(
+            Snapshot_fail_reason::PEER_LOST,
+            std::string("cannot write to the control fd: ") + strerror(errno));
+      }
+      sent += n;
+    }
+    return true;
+  }
+
+  /** Read one line, waiting until the hand-off deadline. EOF, a read
+  error, an over-long line and a failing redo copier all end the wait.
+  @param[out] line  line without newline
+  @return false if no line was read; the reason is recorded */
+  bool read_line(std::string *line) {
+    while (true) {
+      const size_t nl = m_buffer.find('\n');
+      if (nl != std::string::npos) {
+        *line = m_buffer.substr(0, nl);
+        m_buffer.erase(0, nl + 1);
+        if (nl + 1 > SNAPSHOT_FD_LINE_MAX) {
+          return fail(Snapshot_fail_reason::PROTOCOL,
+                      "line longer than 4096 bytes on the control fd");
+        }
+        return true;
+      }
+      if (m_buffer.size() >= SNAPSHOT_FD_LINE_MAX) {
+        return fail(Snapshot_fail_reason::PROTOCOL,
+                    "line longer than 4096 bytes on the control fd");
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= m_deadline) {
+        return fail(Snapshot_fail_reason::TIMEOUT,
+                    "no answer on the control fd within --snapshot-timeout");
+      }
+      if (m_redo_failed && m_redo_failed()) {
+        return fail(Snapshot_fail_reason::REDO_COPY, "log copying failed");
+      }
+
+      /* Wake up every second to check the redo copier. */
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(m_deadline -
+                                                                now)
+              .count();
+      struct pollfd pfd = {m_fd, POLLIN, 0};
+      const int n =
+          poll(&pfd, 1, static_cast<int>(std::min<long long>(remaining, 1000)));
+
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return fail(
+            Snapshot_fail_reason::PEER_LOST,
+            std::string("poll on the control fd failed: ") + strerror(errno));
+      }
+      if (n == 0) {
+        continue;
+      }
+
+      char buf[SNAPSHOT_FD_LINE_MAX];
+      const ssize_t len = recv(m_fd, buf, sizeof(buf), 0);
+      if (len < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return fail(
+            Snapshot_fail_reason::PEER_LOST,
+            std::string("cannot read from the control fd: ") + strerror(errno));
+      }
+      if (len == 0) {
+        return fail(Snapshot_fail_reason::PEER_LOST,
+                    "the peer closed the control fd");
+      }
+      m_buffer.append(buf, len);
+    }
+  }
+
+  /** The control socket. */
+  int m_fd;
+  /** Bytes read and not yet returned as a line. */
+  std::string m_buffer;
+  /** End of the current wait. */
+  std::chrono::steady_clock::time_point m_deadline;
+  /** Redo copier check, polled during a wait. */
+  std::function<bool()> m_redo_failed;
+};
+
 #ifdef UNIV_DEBUG
 /** Name of the debug sync point that selects and drives the test
 transport. */
@@ -727,6 +1031,10 @@ std::unique_ptr<Snapshot_transport> snapshot_transport_create() {
 
   if (opt_snapshot_command != nullptr) {
     return std::make_unique<Snapshot_transport_command>();
+  }
+
+  if (opt_snapshot_control_fd >= 0) {
+    return std::make_unique<Snapshot_transport_fd>(opt_snapshot_control_fd);
   }
 
   xb::error() << "No snapshot transport is available.";

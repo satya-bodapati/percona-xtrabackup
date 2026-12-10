@@ -118,6 +118,7 @@ Place, Suite 330, Boston, MA 02111-1307 USA
 #include "read_filt.h"
 #include "redo_log.h"
 #include "snapshot_backup.h"
+#include "snapshot_handoff.h"
 #include "snapshot_prepare.h"
 #include "space_map.h"
 #include "trx0purge.h"
@@ -8134,6 +8135,14 @@ static bool xb_snapshot_validate_options() {
                     << " cannot be used with --snapshot-control-fd.";
         return false;
       }
+    }
+    std::string fd_error;
+    if (!snapshot_control_fd_check(opt_snapshot_control_fd, &fd_error)) {
+      xb::error() << "--snapshot-control-fd=" << opt_snapshot_control_fd << " "
+                  << fd_error
+                  << ". It must be a connected stream socket inherited from "
+                     "the parent process.";
+      return false;
     }
   }
 
