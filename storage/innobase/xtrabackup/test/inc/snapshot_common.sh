@@ -99,3 +99,37 @@ function snapshot_restore_keep()
     xtrabackup --prepare --target-dir=$image \
                --debug=d,xb_snapshot_recover_torn_pages
 }
+
+########################################################################
+# Write a snapshot command that takes a simulated snapshot: it stops
+# mysqld, copies $PXB_DATADIR and continues mysqld, then prints metadata
+# and a snapshot ID the way --snapshot-command expects.
+# $1 - path of the script to create
+# $2 - directory the script creates with the image
+# $3 - seconds to wait after the copy, while clients keep writing
+########################################################################
+function snapshot_make_command()
+{
+    local script=$1
+    local dest=$2
+    local delay=${3:-0}
+
+    cat > $script <<SCRIPT
+#!/bin/bash
+[ -n "\$PXB_BACKUP_ID" ] || exit 3
+[ -d "\$PXB_DATADIR" ] || exit 3
+[ "\$PXB_SNAPSHOT_MODE" = "keep" -o "\$PXB_SNAPSHOT_MODE" = "export" ] || exit 3
+mysqld_pid=\`cat $MYSQLD_PIDFILE\`
+kill -SIGSTOP \$mysqld_pid
+cp -a --reflink=auto "\$PXB_DATADIR" $dest
+rc=\$?
+kill -SIGCONT \$mysqld_pid
+[ \$rc -eq 0 ] || exit 4
+echo "simulated snapshot of \$PXB_DATADIR taken" >&2
+sleep $delay
+echo "provider=simulated"
+echo "mode=\$PXB_SNAPSHOT_MODE"
+echo "sim-\$PXB_BACKUP_ID"
+SCRIPT
+    chmod 755 $script
+}

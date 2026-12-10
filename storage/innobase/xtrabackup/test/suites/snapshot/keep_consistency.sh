@@ -1,9 +1,9 @@
 ########################################################################
 # Snapshot backups, keep mode, end to end with a simulated snapshot.
 #
-# Clients write while the backup runs. At the hand-off the test stops
-# mysqld, copies the datadir and continues it: an atomic image taken with
-# transactions in flight. The restore is that image plus the stash.
+# Clients write while the backup runs. At the hand-off the snapshot command
+# stops mysqld, copies the datadir and continues it: an atomic image taken
+# with transactions in flight. The restore is that image plus the stash.
 #
 # Consistency is checked two ways:
 #  - a transaction left open across the backup is not in the restore;
@@ -43,24 +43,16 @@ snapshot_start_load 4
 # Let the load build up some data and dirty pages
 sleep 3
 
-xtrabackup --backup --snapshot-mode=keep --snapshot-command=/bin/true \
-           --debug-sync=snapshot_handoff --target-dir=$topdir/stash &
-job_pid=$!
-pid_file=$topdir/stash/xtrabackup_debug_sync
+# The command waits 3 seconds after the copy: clients keep writing between
+# the snapshot and the consistency point, so that the restore depends on
+# the redo copied after the snapshot.
+snapshot_make_command $topdir/snap_cmd $topdir/snap 3
 
-wait_for_xb_to_suspend $pid_file
-xb_pid=`cat $pid_file`
+xtrabackup --backup --snapshot-mode=keep \
+           --snapshot-command=$topdir/snap_cmd --target-dir=$topdir/stash
 
-vlog "Taking the simulated snapshot"
-snapshot_take_simulated $topdir/snap
-
-# Keep writing between the snapshot and the consistency point, so that the
-# restore depends on the redo copied after the snapshot.
-sleep 3
-
-vlog "Resuming xtrabackup"
-kill -SIGCONT $xb_pid
-run_cmd wait $job_pid
+grep -q "Snapshot hand-off: snapshot 'sim-[0-9a-f-]*' accepted" $OUTFILE ||
+    die "The snapshot ID printed by the command was not accepted"
 
 sleep 2
 snapshot_stop_load

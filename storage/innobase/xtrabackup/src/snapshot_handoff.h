@@ -139,6 +139,16 @@ class Snapshot_transport {
   @return false on failure; see last_reason() */
   virtual bool mount(const Snapshot_result &snap, std::string *path) = 0;
 
+  /** keep mode: wait until the storage provider reports the snapshot
+  complete, if the transport has a way to ask. Called after the stash is
+  written and before finish(). The hand-off timeout does not apply: a first
+  snapshot of a large volume can take hours to complete.
+  @param[in]  snap  the accepted snapshot
+  @return false if the snapshot did not complete; see last_reason() */
+  virtual bool wait_complete(const Snapshot_result &snap [[maybe_unused]]) {
+    return true;
+  }
+
   /** Report the final outcome. Best effort.
   @param[in]  ok    true if the backup is complete
   @param[in]  info  outcome details */
@@ -215,9 +225,11 @@ class Snapshot_handoff {
   @return false on failure; the state is then FAILED */
   [[nodiscard]] bool mount(std::string *path);
 
-  /** FINISHING to DONE: report success.
-  @param[in]  info  outcome; backup_id and snapshot_id are filled in here */
-  void done(Finish_info info);
+  /** FINISHING to DONE: in keep mode wait for the snapshot to complete,
+  then report success.
+  @param[in]  info  outcome; backup_id and snapshot_id are filled in here
+  @return false if the snapshot did not complete; the state is then FAILED */
+  [[nodiscard]] bool done(Finish_info info);
 
   /** Any non-terminal state to FAILED: report the failure. Does nothing if
   the state is already terminal.

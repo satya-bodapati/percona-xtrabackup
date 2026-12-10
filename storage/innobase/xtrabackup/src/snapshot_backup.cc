@@ -304,7 +304,7 @@ bool xb_snapshot_backup_handoff(Backup_context &context) {
   return true;
 }
 
-void xb_snapshot_backup_done() {
+bool xb_snapshot_backup_done() {
   ut_a(snapshot_handoff != nullptr);
 
   Finish_info info;
@@ -313,5 +313,5 @@ void xb_snapshot_backup_done() {
   info.binlog_pos = log_status.position;
   info.gtid_executed = log_status.gtid_executed;
 
-  snapshot_handoff->done(info);
+  return snapshot_handoff->done(info);
 }

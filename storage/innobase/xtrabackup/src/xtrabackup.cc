@@ -5137,8 +5137,8 @@ void xtrabackup_backup_func(void) {
   xtrabackup_destroy_datasinks();
 
   /* The last byte of the stash has been written. */
-  if (xb_snapshot_backup()) {
-    xb_snapshot_backup_done();
+  if (xb_snapshot_backup() && !xb_snapshot_backup_done()) {
+    exit(EXIT_FAILURE);
   }
 
   if (wait_throttle) {

@@ -18,7 +18,15 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 
 #include "snapshot_handoff.h"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <chrono>
 #include <cstring>
+#include <vector>
 
 #include <my_dbug.h>
 
@@ -186,8 +194,14 @@ bool Snapshot_handoff::mount(std::string *path) {
   return true;
 }
 
-void Snapshot_handoff::done(Finish_info info) {
+bool Snapshot_handoff::done(Finish_info info) {
   ut_a(m_state == Snapshot_state::FINISHING);
+
+  if (m_info.mode == SNAPSHOT_MODE_KEEP &&
+      !m_transport->wait_complete(m_result)) {
+    fail(m_transport->last_reason(), m_transport->last_message());
+    return false;
+  }
 
   info.backup_id = m_info.backup_id;
   info.snapshot_id = m_result.snapshot_id;
@@ -195,6 +209,7 @@ void Snapshot_handoff::done(Finish_info info) {
 
   m_state = Snapshot_state::DONE;
   m_transport->finish(true, info);
+  return true;
 }
 
 void Snapshot_handoff::fail(Snapshot_fail_reason reason,
@@ -215,6 +230,446 @@ void Snapshot_handoff::fail(Snapshot_fail_reason reason,
   m_state = Snapshot_state::FAILED;
   m_transport->finish(false, info);
 }
+
+/** Process group of the snapshot command that is running, 0 if none. Read
+by the signal handler. */
+static volatile sig_atomic_t snapshot_child_pgid = 0;
+
+/** SIGTERM and SIGINT during a snapshot backup: same as an abort. Kill the
+process group of a running snapshot command and leave at once. The server
+releases the DDL lock and the RocksDB checkpoint when the connection drops.
+Only async-signal-safe calls are allowed here. */
+static void snapshot_signal_handler(int) {
+  const pid_t pgid = snapshot_child_pgid;
+  if (pgid > 0) {
+    kill(-pgid, SIGKILL);
+  }
+  _exit(EXIT_FAILURE);
+}
+
+/** Install the handler for SIGTERM and SIGINT. */
+static void snapshot_install_signal_handler() {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = snapshot_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGINT, &sa, nullptr);
+}
+
+/** Most output a snapshot command may print, in bytes. */
+static constexpr size_t SNAPSHOT_COMMAND_OUTPUT_MAX = 64 * 1024;
+/** Seconds between SIGTERM and SIGKILL when a command is stopped. */
+static constexpr int SNAPSHOT_COMMAND_KILL_GRACE = 5;
+
+/** Runs one snapshot command: no shell, no arguments, its own process
+group, standard output captured, bounded by a timeout. */
+class Snapshot_command {
+ public:
+  /** Constructor.
+  @param[in]  path  absolute path of the program
+  @param[in]  env   NAME=value strings added to the environment */
+  Snapshot_command(const std::string &path, const std::vector<std::string> &env)
+      : m_path(path), m_env(env) {}
+
+  /** Run the command and wait for it.
+  @param[in]  timeout      seconds to wait, 0 for no limit
+  @param[in]  redo_failed  polled during the wait; may be empty
+  @param[out] output       what the command printed on standard output
+  @return true if the command exited with status 0 */
+  [[nodiscard]] bool run(unsigned timeout,
+                         const std::function<bool()> &redo_failed,
+                         std::string *output);
+
+  /** @return why run() failed */
+  Snapshot_fail_reason reason() const { return m_reason; }
+
+  /** @return text for the failure of run() */
+  const std::string &message() const { return m_message; }
+
+ private:
+  /** Record a failure.
+  @param[in]  reason   reason code
+  @param[in]  message  text
+  @return false */
+  bool fail(Snapshot_fail_reason reason, const std::string &message) {
+    m_reason = reason;
+    m_message = "'" + m_path + "' " + message;
+    return false;
+  }
+
+  /** Stop the command: SIGTERM to its process group, a grace period, then
+  SIGKILL. Always reaps the child. */
+  void stop();
+
+  /** Check the conditions that end the wait early.
+  @param[in]  redo_failed  redo copier check; may be empty
+  @return false, after stopping the command, if the wait is over */
+  [[nodiscard]] bool keep_waiting(const std::function<bool()> &redo_failed);
+
+  /** Program to run. */
+  std::string m_path;
+  /** Additions to the environment. */
+  std::vector<std::string> m_env;
+  /** Child process, also its process group. */
+  pid_t m_pid{-1};
+  /** True if the child has been reaped. */
+  bool m_reaped{false};
+  /** Exit status from waitpid(). */
+  int m_status{0};
+  /** When the wait ends; meaningful if m_has_deadline. */
+  std::chrono::steady_clock::time_point m_deadline;
+  /** False if there is no timeout. */
+  bool m_has_deadline{false};
+  /** Reason of the failure. */
+  Snapshot_fail_reason m_reason{Snapshot_fail_reason::NONE};
+  /** Text of the failure. */
+  std::string m_message;
+};
+
+void Snapshot_command::stop() {
+  if (m_reaped || m_pid <= 0) {
+    return;
+  }
+
+  kill(-m_pid, SIGTERM);
+  for (int i = 0; i < SNAPSHOT_COMMAND_KILL_GRACE * 10; i++) {
+    if (waitpid(m_pid, &m_status, WNOHANG) == m_pid) {
+      m_reaped = true;
+      break;
+    }
+    usleep(100000);
+  }
+
+  /* Whatever is left of the group, including children of a command that
+  has already exited. */
+  kill(-m_pid, SIGKILL);
+  if (!m_reaped) {
+    while (waitpid(m_pid, &m_status, 0) < 0 && errno == EINTR) {
+    }
+    m_reaped = true;
+  }
+}
+
+bool Snapshot_command::keep_waiting(const std::function<bool()> &redo_failed) {
+  if (m_has_deadline && std::chrono::steady_clock::now() >= m_deadline) {
+    stop();
+    return fail(Snapshot_fail_reason::TIMEOUT, "did not finish in time");
+  }
+  if (redo_failed && redo_failed()) {
+    stop();
+    return fail(Snapshot_fail_reason::REDO_COPY,
+                "was stopped because log copying failed");
+  }
+  return true;
+}
+
+bool Snapshot_command::run(unsigned timeout,
+                           const std::function<bool()> &redo_failed,
+                           std::string *output) {
+  output->clear();
+  m_has_deadline = timeout > 0;
+  m_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+
+  /* Build everything the child needs before fork(): this process has
+  other threads, so the child may only make async-signal-safe calls. */
+  std::vector<std::string> names;
+  for (const auto &entry : m_env) {
+    names.push_back(entry.substr(0, entry.find('=') + 1));
+  }
+  std::vector<char *> envp;
+  for (char **e = environ; e != nullptr && *e != nullptr; e++) {
+    bool replaced = false;
+    for (const auto &name : names) {
+      if (strncmp(*e, name.c_str(), name.size()) == 0) {
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      envp.push_back(*e);
+    }
+  }
+  for (auto &entry : m_env) {
+    envp.push_back(entry.data());
+  }
+  envp.push_back(nullptr);
+
+  char *const argv[] = {m_path.data(), nullptr};
+
+  const int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  int fds[2];
+  if (devnull < 0 || pipe2(fds, O_CLOEXEC) != 0) {
+    const std::string error = strerror(errno);
+    if (devnull >= 0) close(devnull);
+    return fail(Snapshot_fail_reason::IO, "cannot be started: " + error);
+  }
+
+  m_pid = fork();
+  if (m_pid < 0) {
+    const std::string error = strerror(errno);
+    close(devnull);
+    close(fds[0]);
+    close(fds[1]);
+    return fail(Snapshot_fail_reason::IO, "cannot be started: " + error);
+  }
+
+  if (m_pid == 0) {
+    /* Child. New process group, so that the command and everything it
+    starts can be stopped together. */
+    setpgid(0, 0);
+
+    dup2(devnull, STDIN_FILENO);
+    dup2(fds[1], STDOUT_FILENO);
+    /* stderr is inherited and lands in the xtrabackup log. Nothing else
+    is: not the server connections, not the control fd. */
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) != 0)
+#endif
+    {
+      const long max_fd = sysconf(_SC_OPEN_MAX);
+      for (int fd = 3; fd < max_fd; fd++) {
+        close(fd);
+      }
+    }
+
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigprocmask(SIG_SETMASK, &mask, nullptr);
+
+    execve(m_path.c_str(), argv, envp.data());
+    _exit(127);
+  }
+
+  /* Parent. Set the group here too, in case the child has not run yet. */
+  setpgid(m_pid, m_pid);
+  snapshot_child_pgid = m_pid;
+  close(devnull);
+  close(fds[1]);
+
+  bool ok = true;
+  bool eof = false;
+
+  while (ok && !eof) {
+    struct pollfd pfd = {fds[0], POLLIN, 0};
+    const int n = poll(&pfd, 1, 1000);
+
+    if (n < 0 && errno != EINTR) {
+      stop();
+      ok = fail(Snapshot_fail_reason::IO,
+                std::string("poll failed: ") + strerror(errno));
+      break;
+    }
+
+    if (n > 0) {
+      char buf[4096];
+      const ssize_t len = read(fds[0], buf, sizeof(buf));
+      if (len < 0 && errno != EINTR) {
+        stop();
+        ok = fail(Snapshot_fail_reason::IO,
+                  std::string("read failed: ") + strerror(errno));
+        break;
+      }
+      if (len == 0) {
+        eof = true;
+      } else if (len > 0) {
+        output->append(buf, len);
+        if (output->size() > SNAPSHOT_COMMAND_OUTPUT_MAX) {
+          stop();
+          ok = fail(Snapshot_fail_reason::PROTOCOL,
+                    "printed more than 64 KiB of output");
+          break;
+        }
+      }
+    }
+
+    ok = keep_waiting(redo_failed);
+  }
+
+  close(fds[0]);
+
+  /* The command may close its output and keep running. */
+  while (ok && !m_reaped) {
+    const pid_t waited = waitpid(m_pid, &m_status, WNOHANG);
+    if (waited == m_pid) {
+      m_reaped = true;
+      break;
+    }
+    if (waited < 0 && errno != EINTR) {
+      m_reaped = true;
+      ok = fail(Snapshot_fail_reason::IO,
+                std::string("waitpid failed: ") + strerror(errno));
+      break;
+    }
+    usleep(50000);
+    ok = keep_waiting(redo_failed);
+  }
+
+  snapshot_child_pgid = 0;
+
+  if (!ok) {
+    return false;
+  }
+
+  if (WIFSIGNALED(m_status)) {
+    return fail(Snapshot_fail_reason::PEER_LOST,
+                "was killed by signal " + std::to_string(WTERMSIG(m_status)));
+  }
+  if (!WIFEXITED(m_status) || WEXITSTATUS(m_status) != 0) {
+    return fail(Snapshot_fail_reason::ABORTED,
+                "exited with status " + std::to_string(WEXITSTATUS(m_status)));
+  }
+  return true;
+}
+
+/** Split the output of a command into its non-empty lines.
+@param[in]  output  standard output of the command
+@return the lines, without their newline */
+static std::vector<std::string> snapshot_output_lines(
+    const std::string &output) {
+  std::vector<std::string> lines;
+  size_t start = 0;
+
+  while (start < output.size()) {
+    size_t end = output.find('\n', start);
+    if (end == std::string::npos) {
+      end = output.size();
+    }
+    if (end > start) {
+      lines.push_back(output.substr(start, end - start));
+    }
+    start = end + 1;
+  }
+  return lines;
+}
+
+/** Transport B: --snapshot-command. xtrabackup runs a program of the user
+at the hand-off; its exit status stands in for done or abort and its last
+line of output is the snapshot ID. */
+class Snapshot_transport_command : public Snapshot_transport {
+ public:
+  const char *name() const override { return "command"; }
+
+  bool handoff(const Handoff_info &info, Snapshot_result *out) override {
+    m_env = {
+        "PXB_BACKUP_ID=" + info.backup_id, "PXB_DATADIR=" + info.datadir,
+        std::string("PXB_SNAPSHOT_MODE=") + xb_snapshot_mode_name(info.mode)};
+    m_mode = info.mode;
+    m_timeout = info.timeout;
+
+    std::string output;
+    Snapshot_command command(opt_snapshot_command, m_env);
+    if (!command.run(info.timeout, info.redo_failed, &output)) {
+      return fail(command.reason(), "--snapshot-command " + command.message());
+    }
+
+    /* Lines of the form key=value are metadata; the last line is the
+    snapshot ID. Anything else is refused, never skipped. */
+    const auto lines = snapshot_output_lines(output);
+    if (lines.empty()) {
+      return fail(Snapshot_fail_reason::PROTOCOL,
+                  "--snapshot-command printed no snapshot ID");
+    }
+
+    for (size_t i = 0; i + 1 < lines.size(); i++) {
+      const size_t eq = lines[i].find('=');
+      if (eq == std::string::npos) {
+        return fail(Snapshot_fail_reason::PROTOCOL,
+                    "--snapshot-command printed a line that is neither "
+                    "key=value nor the last line");
+      }
+      std::string error;
+      if (!snapshot_metadata_add(out, lines[i].substr(0, eq),
+                                 lines[i].substr(eq + 1), &error)) {
+        return fail(Snapshot_fail_reason::PROTOCOL,
+                    "--snapshot-command: " + error);
+      }
+    }
+
+    if (!snapshot_id_is_valid(lines.back())) {
+      return fail(Snapshot_fail_reason::PROTOCOL,
+                  "--snapshot-command printed an invalid snapshot ID");
+    }
+
+    out->snapshot_id = lines.back();
+    m_env.push_back("PXB_SNAPSHOT_ID=" + out->snapshot_id);
+    return true;
+  }
+
+  bool mount(const Snapshot_result &, std::string *path) override {
+    if (opt_snapshot_mount_command == nullptr) {
+      return fail(Snapshot_fail_reason::PROTOCOL,
+                  "--snapshot-mode=export needs --snapshot-mount-command");
+    }
+
+    std::string output;
+    Snapshot_command command(opt_snapshot_mount_command, m_env);
+    if (!command.run(m_timeout, nullptr, &output)) {
+      return fail(command.reason(),
+                  "--snapshot-mount-command " + command.message());
+    }
+
+    const auto lines = snapshot_output_lines(output);
+    if (lines.size() != 1) {
+      return fail(Snapshot_fail_reason::PROTOCOL,
+                  "--snapshot-mount-command must print exactly one line, "
+                  "the path of the data directory in the snapshot");
+    }
+    *path = lines.back();
+    return true;
+  }
+
+  bool wait_complete(const Snapshot_result &) override {
+    if (opt_snapshot_wait_command == nullptr) {
+      return true;
+    }
+
+    xb::info() << "Waiting for the snapshot to complete: running "
+               << opt_snapshot_wait_command;
+
+    std::string output;
+    Snapshot_command command(opt_snapshot_wait_command, m_env);
+    if (!command.run(0, nullptr, &output)) {
+      return fail(command.reason(),
+                  "--snapshot-wait-command " + command.message());
+    }
+    return true;
+  }
+
+  void finish(bool ok, const Finish_info &info) override {
+    /* The delete command runs after a verified export, and after a failure
+    that left a snapshot behind. */
+    const bool remove_snapshot = opt_snapshot_delete_command != nullptr &&
+                                 !info.snapshot_id.empty() &&
+                                 (!ok || m_mode == SNAPSHOT_MODE_EXPORT);
+
+    if (!remove_snapshot) {
+      return;
+    }
+
+    xb::info() << "Deleting snapshot '" << info.snapshot_id << "': running "
+               << opt_snapshot_delete_command;
+
+    std::string output;
+    Snapshot_command command(opt_snapshot_delete_command, m_env);
+    if (!command.run(m_timeout, nullptr, &output)) {
+      xb::warn() << "--snapshot-delete-command " << command.message()
+                 << ". Snapshot '" << info.snapshot_id
+                 << "' may have to be deleted by hand.";
+    }
+  }
+
+ private:
+  /** Environment additions for the commands. */
+  std::vector<std::string> m_env;
+  /** keep or export. */
+  snapshot_mode_t m_mode{SNAPSHOT_MODE_NONE};
+  /** Hand-off timeout, also the limit of the mount and delete commands. */
+  unsigned m_timeout{0};
+};
 
 #ifdef UNIV_DEBUG
 /** Name of the debug sync point that selects and drives the test
@@ -267,6 +722,12 @@ std::unique_ptr<Snapshot_transport> snapshot_transport_create() {
     return std::make_unique<Snapshot_transport_debug_sync>();
   }
 #endif /* UNIV_DEBUG */
+
+  snapshot_install_signal_handler();
+
+  if (opt_snapshot_command != nullptr) {
+    return std::make_unique<Snapshot_transport_command>();
+  }
 
   xb::error() << "No snapshot transport is available.";
   return nullptr;

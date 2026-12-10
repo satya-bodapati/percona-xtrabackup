@@ -104,7 +104,9 @@ lock.
 [[nodiscard]] bool xb_snapshot_backup_handoff(Backup_context &context);
 
 /** Report a complete snapshot backup to the snapshot taker. Call after the
-last file of the stash has been written. */
-void xb_snapshot_backup_done();
+last file of the stash has been written. In keep mode this first waits for
+the snapshot to be reported complete, if a wait command was given.
+@return false if the snapshot did not complete; the caller must exit */
+[[nodiscard]] bool xb_snapshot_backup_done();
 
 #endif /* XTRABACKUP_SNAPSHOT_BACKUP_H */
