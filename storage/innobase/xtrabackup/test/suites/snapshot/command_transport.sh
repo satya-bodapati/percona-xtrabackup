@@ -5,8 +5,10 @@
 ########################################################################
 
 . inc/common.sh
+. inc/snapshot_common.sh
 
 start_server
+snapshot_init
 
 $MYSQL $MYSQL_ARGS -e "CREATE TABLE t1 (id INT PRIMARY KEY)" test
 
@@ -33,13 +35,13 @@ function failed_backup()
     local message=$2
     shift 2
     n=$((n + 1))
-    local dir=$topdir/stash_$n
+    local stream=$topdir/failed_$n.xbstream
     local log=$topdir/failed_$n.log
 
     vlog "===> expecting failure '$reason': $@"
     set +e
-    $XB_BIN $XB_ARGS --backup --snapshot-mode=keep --target-dir=$dir "$@" \
-        > $log 2>&1
+    $XB_BIN $XB_ARGS --backup --snapshot-mode=keep $SNAPSHOT_STREAM "$@" \
+        > $stream 2> $log
     local rc=$?
     set -e
     cat $log
@@ -48,8 +50,7 @@ function failed_backup()
     grep -q "Snapshot backup failed ($reason)" $log ||
         die "Expected failure reason '$reason'"
     grep -q -- "$message" $log || die "Expected '$message' in the error"
-    [ ! -f $dir/xtrabackup_info ] ||
-        die "A failed backup wrote xtrabackup_info"
+    snapshot_assert_incomplete $stream
 
     # No lock is left: DDL completes at once
     run_cmd timeout 20 $MYSQL $MYSQL_ARGS \
@@ -138,8 +139,8 @@ make_command slow <<EOF
 echo \$\$ > $topdir/slow.pid
 sleep 600
 EOF
-$XB_BIN $XB_ARGS --backup --snapshot-mode=keep --target-dir=$topdir/stash_term \
-    --snapshot-command=$topdir/slow > $topdir/term.log 2>&1 &
+$XB_BIN $XB_ARGS --backup --snapshot-mode=keep $SNAPSHOT_STREAM \
+    --snapshot-command=$topdir/slow > $topdir/term.xbstream 2> $topdir/term.log &
 xb_pid=$!
 i=0
 while [ ! -f $topdir/slow.pid ] ; do
@@ -158,8 +159,7 @@ sleep 1
 if kill -0 `cat $topdir/slow.pid` 2>/dev/null ; then
     die "The snapshot command survived the SIGTERM to xtrabackup"
 fi
-[ ! -f $topdir/stash_term/xtrabackup_info ] ||
-    die "An interrupted backup wrote xtrabackup_info"
+snapshot_assert_incomplete $topdir/term.xbstream
 run_cmd timeout 20 $MYSQL $MYSQL_ARGS \
     -e "ALTER TABLE t1 ADD COLUMN after_term INT" test
 
@@ -174,9 +174,10 @@ EOF
 make_command wait_ok <<EOF
 echo "\$PXB_SNAPSHOT_ID" > $topdir/waited_for
 EOF
-xtrabackup --backup --snapshot-mode=keep --target-dir=$topdir/stash_good \
+xtrabackup --backup --snapshot-mode=keep $SNAPSHOT_STREAM \
            --snapshot-command=$topdir/good \
-           --snapshot-wait-command=$topdir/wait_ok
+           --snapshot-wait-command=$topdir/wait_ok > $topdir/good.xbstream
+snapshot_extract_stash $topdir/good.xbstream $topdir/stash_good
 [ -f $topdir/stash_good/xtrabackup_info ] ||
     die "The successful backup has no xtrabackup_info"
 grep -q "^snap-[0-9a-f-]*$" $topdir/waited_for ||
@@ -187,5 +188,5 @@ make_command wait_fail <<EOF
 exit 2
 EOF
 run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
-    --target-dir=$topdir/stash_wait --snapshot-command=$topdir/good \
-    --snapshot-wait-command=$topdir/wait_fail
+    $SNAPSHOT_STREAM --snapshot-command=$topdir/good \
+    --snapshot-wait-command=$topdir/wait_fail > /dev/null

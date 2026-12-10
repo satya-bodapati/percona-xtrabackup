@@ -56,6 +56,11 @@ extern char *opt_snapshot_delete_command;
 /** --snapshot-wait-command: returns when the snapshot is complete. */
 extern char *opt_snapshot_wait_command;
 
+/** Directory of the doublewrite files of the server, relative to the
+datadir; "." for the datadir itself. Set by the preflight checks and
+written to backup-my.cnf. */
+extern std::string xb_snapshot_doublewrite_dir_rel;
+
 /** Default of --snapshot-timeout, in seconds. */
 constexpr uint SNAPSHOT_TIMEOUT_DEFAULT = 300;
 

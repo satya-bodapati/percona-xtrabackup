@@ -5,10 +5,12 @@
 ########################################################################
 
 . inc/common.sh
+. inc/snapshot_common.sh
 
 require_debug_pxb_version
 
 start_server
+snapshot_init
 
 $MYSQL $MYSQL_ARGS -e "CREATE TABLE t1 (id INT PRIMARY KEY)" test
 
@@ -19,11 +21,12 @@ function failed_handoff()
 {
     local keyword=$1
     local message=$2
-    local dir=$topdir/stash_$keyword
+    local dir=$topdir/xb_tmp
 
     $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
         --snapshot-command=/bin/true --debug-sync=snapshot_handoff \
-        --debug=d,$keyword --target-dir=$dir > $topdir/$keyword.log 2>&1 &
+        --debug=d,$keyword $SNAPSHOT_STREAM \
+        > $topdir/$keyword.xbstream 2> $topdir/$keyword.log &
     local job_pid=$!
 
     wait_for_xb_to_suspend $dir/xtrabackup_debug_sync
@@ -46,8 +49,7 @@ function failed_handoff()
     [ $rc -ne 0 ] || die "The backup succeeded although the hand-off failed"
     grep -q "Snapshot backup failed ($message)" $topdir/$keyword.log ||
         die "Expected failure reason '$message'"
-    [ ! -f $dir/xtrabackup_info ] ||
-        die "A failed backup wrote xtrabackup_info"
+    snapshot_assert_incomplete $topdir/$keyword.xbstream
 
     # The lock is gone: the blocked DDL completes
     run_cmd wait $ddl_pid

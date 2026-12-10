@@ -9,6 +9,41 @@
 
 SNAPSHOT_LOAD_PIDS=""
 
+# In keep mode xtrabackup refuses a local --target-dir on the device of the
+# datadir, and the test directories all share one device. The tests stream
+# the stash instead, which is also what the Kubernetes operator does.
+# --target-dir is then only scratch space. Call snapshot_init after
+# start_server, which sets $topdir.
+SNAPSHOT_STREAM=""
+
+function snapshot_init()
+{
+    SNAPSHOT_STREAM="--stream=xbstream --target-dir=$topdir/xb_tmp"
+}
+
+########################################################################
+# Extract a streamed stash.
+# $1 - xbstream file
+# $2 - directory to create
+########################################################################
+function snapshot_extract_stash()
+{
+    mkdir -p $2
+    run_cmd xbstream -x -C $2 < $1
+}
+
+########################################################################
+# Fail if a stream of a failed backup contains xtrabackup_info, the file
+# that marks a stash as complete.
+# $1 - xbstream file
+########################################################################
+function snapshot_assert_incomplete()
+{
+    if [ -f $1 ] && grep -aq "xtrabackup_info" $1 ; then
+        die "A failed backup wrote xtrabackup_info"
+    fi
+}
+
 ########################################################################
 # Take a simulated snapshot of the datadir of the current server.
 # $1 - directory to create with the image

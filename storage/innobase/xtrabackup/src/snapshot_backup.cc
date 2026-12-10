@@ -18,8 +18,11 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 
 #include "snapshot_backup.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <vector>
@@ -251,6 +254,222 @@ static void snapshot_backup_at_exit() {
   }
 }
 
+std::string xb_snapshot_doublewrite_dir_rel = ".";
+
+/** Read one value from the server.
+@param[in]  query  query returning one row with one non-NULL column
+@return the value, empty if there is no row */
+static std::string snapshot_server_value(const char *query) {
+  char *value = read_mysql_one_value(main_conn(), query);
+  std::string result = value != nullptr ? value : "";
+  free(value);
+  return result;
+}
+
+/** Resolve a path of the server and check that it is inside the datadir.
+A snapshot holds one volume, so everything InnoDB and MyRocks need must be
+under the datadir.
+@param[in]  path          path as the server has it; relative paths are
+                          relative to the datadir
+@param[in]  real_datadir  resolved datadir, without trailing separator
+@param[out] rel           path relative to the datadir, "." for the datadir
+@return false if the path cannot be resolved or leaves the datadir */
+static bool snapshot_path_in_datadir(const std::string &path,
+                                     const std::string &real_datadir,
+                                     std::string *rel) {
+  const std::string full =
+      (!path.empty() && path[0] == '/') ? path : real_datadir + "/" + path;
+
+  char resolved[PATH_MAX];
+  if (realpath(full.c_str(), resolved) == nullptr) {
+    return false;
+  }
+
+  const std::string real = resolved;
+  if (real == real_datadir) {
+    *rel = ".";
+    return true;
+  }
+  if (real.size() > real_datadir.size() &&
+      real.compare(0, real_datadir.size(), real_datadir) == 0 &&
+      real[real_datadir.size()] == '/') {
+    *rel = real.substr(real_datadir.size() + 1);
+    return true;
+  }
+  return false;
+}
+
+/** The preflight checks of a snapshot backup. They run after the
+tablespaces are loaded and before the RocksDB checkpoint is created, so a
+refusal costs nothing.
+@param[out] error  why the backup is refused
+@return false if the backup is refused */
+static bool snapshot_preflight(std::string *error) {
+  char resolved[PATH_MAX];
+  if (realpath(mysql_real_data_home, resolved) == nullptr) {
+    *error = std::string("cannot resolve the datadir '") +
+             mysql_real_data_home + "': " + strerror(errno);
+    return false;
+  }
+  const std::string real_datadir = resolved;
+  std::string rel;
+
+  /* Torn pages in the snapshot are repaired from the doublewrite files.
+  DETECT_AND_RECOVER is the same as ON. */
+  const std::string doublewrite =
+      snapshot_server_value("SELECT @@GLOBAL.innodb_doublewrite");
+  if (strcasecmp(doublewrite.c_str(), "ON") != 0 &&
+      strcasecmp(doublewrite.c_str(), "1") != 0 &&
+      strcasecmp(doublewrite.c_str(), "DETECT_AND_RECOVER") != 0) {
+    *error = "innodb_doublewrite is " + doublewrite +
+             ". A snapshot can hold torn pages, which can only be repaired "
+             "with innodb_doublewrite=ON.";
+    return false;
+  }
+
+  /* Every tablespace file must be on the snapshotted volume. */
+  std::string outside;
+  Fil_iterator::for_each_file([&](fil_node_t *file) {
+    if (outside.empty() &&
+        !snapshot_path_in_datadir(file->name, real_datadir, &rel)) {
+      outside = file->name;
+    }
+    return DB_SUCCESS;
+  });
+  if (!outside.empty()) {
+    *error = "tablespace file '" + outside +
+             "' is outside the datadir. A snapshot of the data volume would "
+             "not contain it.";
+    return false;
+  }
+
+  /* The server puts a relative doublewrite directory under the datadir,
+  with a # in front unless it starts with # or a dot. */
+  std::string dblwr_dir = snapshot_server_value(
+      "SELECT IFNULL(@@GLOBAL.innodb_doublewrite_dir, '')");
+  if (dblwr_dir.empty()) {
+    dblwr_dir = ".";
+  } else if (dblwr_dir[0] != '/' && dblwr_dir[0] != '#' &&
+             dblwr_dir[0] != '.') {
+    dblwr_dir.insert(0, "#");
+  }
+
+  const struct {
+    const char *name;
+    std::string value;
+    std::string *rel;
+  } dirs[] = {
+      {"innodb_data_home_dir",
+       snapshot_server_value(
+           "SELECT IFNULL(@@GLOBAL.innodb_data_home_dir, '')"),
+       &rel},
+      {"innodb_undo_directory",
+       snapshot_server_value(
+           "SELECT IFNULL(@@GLOBAL.innodb_undo_directory, '')"),
+       &rel},
+      {"innodb_doublewrite_dir", dblwr_dir, &xb_snapshot_doublewrite_dir_rel},
+  };
+  for (const auto &dir : dirs) {
+    const std::string value = dir.value.empty() ? "." : dir.value;
+    if (!snapshot_path_in_datadir(value, real_datadir, dir.rel)) {
+      *error = std::string(dir.name) + " '" + value +
+               "' is not inside the datadir. A snapshot of the data volume "
+               "would not contain it.";
+      return false;
+    }
+  }
+
+  if (have_rocksdb && opt_rocksdb_datadir != nullptr &&
+      !snapshot_path_in_datadir(opt_rocksdb_datadir, real_datadir, &rel)) {
+    *error = std::string("rocksdb_datadir '") + opt_rocksdb_datadir +
+             "' is not inside the datadir. A snapshot of the data volume "
+             "would not contain it.";
+    return false;
+  }
+
+  /* Tables of non-transactional engines cannot be brought to the
+  consistency point by redo. */
+  {
+    MYSQL_RES *result = xb_mysql_query(
+        main_conn(),
+        "SELECT CONCAT(table_schema, '.', table_name, ' (', engine, ')') "
+        "FROM information_schema.tables "
+        "WHERE table_type = 'BASE TABLE' "
+        "AND engine NOT IN ('InnoDB', 'ROCKSDB') "
+        "AND table_schema NOT IN ('mysql', 'information_schema', "
+        "'performance_schema', 'sys') "
+        "LIMIT 11",
+        true);
+    std::string tables;
+    int n = 0;
+    while (MYSQL_ROW row = mysql_fetch_row(result)) {
+      if (++n > 10) {
+        tables += ", ...";
+        break;
+      }
+      tables += (tables.empty() ? "" : ", ") + std::string(row[0]);
+    }
+    mysql_free_result(result);
+
+    if (n > 0) {
+      *error =
+          "snapshot backups support only InnoDB and MyRocks tables. "
+          "Tables in other engines: " +
+          tables;
+      return false;
+    }
+  }
+
+  struct stat datadir_stat;
+  if (stat(real_datadir.c_str(), &datadir_stat) != 0) {
+    *error = "cannot stat the datadir: " + std::string(strerror(errno));
+    return false;
+  }
+
+  /* The stash is written after the snapshot, so the snapshot never has it.
+  On the snapshotted volume it would be lost with the volume. */
+  if (opt_snapshot_mode == SNAPSHOT_MODE_KEEP && !xtrabackup_stream) {
+    struct stat target_stat;
+    if (stat(xtrabackup_target_dir, &target_stat) == 0 &&
+        target_stat.st_dev == datadir_stat.st_dev) {
+      *error = std::string("--target-dir '") + xtrabackup_target_dir +
+               "' is on the same device as the datadir. In keep mode the "
+               "files xtrabackup writes must not be on the volume that is "
+               "snapshotted. Use another volume or --stream.";
+      return false;
+    }
+  }
+
+  /* Warnings */
+  const std::string flush_method =
+      snapshot_server_value("SELECT @@GLOBAL.innodb_flush_method");
+  if (strcasecmp(flush_method.c_str(), "O_DIRECT_NO_FSYNC") == 0) {
+    xb::warn() << "innodb_flush_method is O_DIRECT_NO_FSYNC: the size of a "
+                  "data file that was being extended may not be durable at "
+                  "the instant of the snapshot.";
+  }
+
+  if (DIR *dir = opendir(real_datadir.c_str())) {
+    while (struct dirent *entry = readdir(dir)) {
+      if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+        continue;
+      }
+      const std::string path = real_datadir + "/" + entry->d_name;
+      struct stat st;
+      if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+          st.st_dev != datadir_stat.st_dev) {
+        xb::warn() << "'" << path
+                   << "' is on another device than the datadir. A snapshot "
+                      "of one volume does not contain it.";
+        break;
+      }
+    }
+    closedir(dir);
+  }
+
+  return true;
+}
+
 /** The abort path of a failed hand-off: stop the redo copier, remove the
 RocksDB checkpoint and release the DDL lock by closing the connections.
 The failure has already been reported to the snapshot taker.
@@ -279,6 +498,13 @@ bool xb_snapshot_backup_handoff(Backup_context &context) {
 
   snapshot_handoff = new Snapshot_handoff(std::move(transport));
   atexit(snapshot_backup_at_exit);
+
+  std::string preflight_error;
+  if (!snapshot_preflight(&preflight_error)) {
+    snapshot_handoff->fail(Snapshot_fail_reason::PREFLIGHT, preflight_error);
+    snapshot_backup_abort(context, false);
+    return false;
+  }
 
   /* The checkpoint must exist before the snapshot is taken, so that the
   snapshot contains a consistent copy of the RocksDB files. File deletions

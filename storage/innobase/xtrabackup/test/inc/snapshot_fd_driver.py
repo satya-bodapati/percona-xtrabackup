@@ -21,7 +21,8 @@ Scenarios:
 --snapshot-cmd is a shell command run after "ready" arrives and before the
 answer is sent; the tests take their simulated snapshot with it.
 
-Every line received from xtrabackup is printed as "RECV: <line>". The exit
+Every line received from xtrabackup is printed as "RECV: <line>" on standard
+error, because standard output carries the stream of xtrabackup. The exit
 status is that of xtrabackup, or 99 if xtrabackup did not follow the
 protocol.
 """
@@ -56,27 +57,27 @@ def main():
     def recv():
         line = reader.readline()
         if line:
-            print("RECV: " + line.rstrip("\n"), flush=True)
+            print("RECV: " + line.rstrip("\n"), file=sys.stderr, flush=True)
         return line
 
     def send(text):
         try:
             ours.sendall(text.encode("ascii"))
         except OSError as e:
-            print("SEND FAILED: %s" % e, flush=True)
+            print("SEND FAILED: %s" % e, file=sys.stderr, flush=True)
 
     line = recv()
     if not line:
-        print("NO READY LINE", flush=True)
+        print("NO READY LINE", file=sys.stderr, flush=True)
         sys.exit(proc.wait() or 99)
 
     ready = json.loads(line)
     for key in ("v", "state", "backup_id", "mode", "from_lsn", "timeout"):
         if key not in ready:
-            print("READY LINE LACKS %s" % key, flush=True)
+            print("READY LINE LACKS %s" % key, file=sys.stderr, flush=True)
             protocol_ok = False
     if ready.get("state") != "ready" or ready.get("v") != 1:
-        print("BAD READY LINE", flush=True)
+        print("BAD READY LINE", file=sys.stderr, flush=True)
         protocol_ok = False
 
     if snapshot_cmd:
@@ -90,10 +91,10 @@ def main():
         send("done %s\n" % snapshot_id)
         finishing = recv()
         if not finishing or json.loads(finishing).get("state") != "finishing":
-            print("NO FINISHING LINE", flush=True)
+            print("NO FINISHING LINE", file=sys.stderr, flush=True)
             protocol_ok = False
         elif json.loads(finishing).get("snapshot_id") != snapshot_id:
-            print("FINISHING LINE HAS THE WRONG SNAPSHOT ID", flush=True)
+            print("FINISHING LINE HAS THE WRONG SNAPSHOT ID", file=sys.stderr, flush=True)
             protocol_ok = False
     elif scenario == "abort":
         send("abort\n")
@@ -121,7 +122,7 @@ def main():
             pass
 
     rc = proc.wait()
-    print("EXIT: %d" % rc, flush=True)
+    print("EXIT: %d" % rc, file=sys.stderr, flush=True)
     if not protocol_ok:
         sys.exit(99)
     sys.exit(rc if rc >= 0 else 1)

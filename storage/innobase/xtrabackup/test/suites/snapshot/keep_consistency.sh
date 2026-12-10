@@ -17,6 +17,7 @@
 require_debug_pxb_version
 
 start_server
+snapshot_init
 
 $MYSQL $MYSQL_ARGS test <<EOF
 CREATE TABLE t1 (id INT PRIMARY KEY AUTO_INCREMENT, k INT, c VARCHAR(200),
@@ -49,7 +50,9 @@ sleep 3
 snapshot_make_command $topdir/snap_cmd $topdir/snap 3
 
 xtrabackup --backup --snapshot-mode=keep \
-           --snapshot-command=$topdir/snap_cmd --target-dir=$topdir/stash
+           --snapshot-command=$topdir/snap_cmd $SNAPSHOT_STREAM \
+           > $topdir/stash.xbstream
+snapshot_extract_stash $topdir/stash.xbstream $topdir/stash
 
 grep -q "Snapshot hand-off: snapshot 'sim-[0-9a-f-]*' accepted" $OUTFILE ||
     die "The snapshot ID printed by the command was not accepted"

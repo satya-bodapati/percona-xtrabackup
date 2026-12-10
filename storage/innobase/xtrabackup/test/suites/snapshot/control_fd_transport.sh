@@ -5,8 +5,10 @@
 ########################################################################
 
 . inc/common.sh
+. inc/snapshot_common.sh
 
 start_server
+snapshot_init
 
 $MYSQL $MYSQL_ARGS -e "CREATE TABLE t1 (id INT PRIMARY KEY)" test
 
@@ -23,13 +25,13 @@ function failed_handoff()
     local reason=$2
     shift 2
     n=$((n + 1))
-    local dir=$topdir/stash_$scenario
+    local stream=$topdir/$scenario.xbstream
     local log=$topdir/$scenario.log
 
     vlog "===> scenario $scenario, expecting reason $reason"
     set +e
     $DRIVER $scenario -- $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
-        --target-dir=$dir "$@" > $log 2>&1
+        $SNAPSHOT_STREAM "$@" > $stream 2> $log
     local rc=$?
     set -e
     cat $log
@@ -42,8 +44,7 @@ function failed_handoff()
         grep -q "RECV: {\"v\":1,\"state\":\"failed\",\"reason\":\"$reason\"" $log ||
             die "The peer was not told that the backup failed with '$reason'"
     fi
-    [ ! -f $dir/xtrabackup_info ] ||
-        die "A failed backup wrote xtrabackup_info"
+    snapshot_assert_incomplete $stream
 
     # No lock is left: DDL completes at once
     run_cmd timeout 20 $MYSQL $MYSQL_ARGS \
@@ -52,9 +53,10 @@ function failed_handoff()
 
 vlog "The peer answers done"
 $DRIVER done -- $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
-    --target-dir=$topdir/stash_done > $topdir/done.log 2>&1 ||
+    $SNAPSHOT_STREAM > $topdir/done.xbstream 2> $topdir/done.log ||
     { cat $topdir/done.log ; die "The backup failed in scenario done" ; }
 cat $topdir/done.log
+snapshot_extract_stash $topdir/done.xbstream $topdir/stash_done
 
 grep -q 'RECV: {"v":1,"state":"ready","backup_id":"[0-9a-f-]*","mode":"keep","from_lsn":[0-9]*,"timeout":300}' \
      $topdir/done.log || die "Unexpected ready line"
@@ -83,11 +85,11 @@ failed_handoff wrong_state protocol
 
 vlog "A control fd that is not a socket is refused at start"
 run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
-    --target-dir=$topdir/stash_nosock --snapshot-control-fd=0 < /dev/null
+    $SNAPSHOT_STREAM --snapshot-control-fd=0 < /dev/null > /dev/null
 grep -q "snapshot-control-fd=0 is not a socket" $OUTFILE ||
     die "A control fd that is not a socket was not refused"
 
 run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
-    --target-dir=$topdir/stash_closed --snapshot-control-fd=77
+    $SNAPSHOT_STREAM --snapshot-control-fd=77 > /dev/null
 grep -q "snapshot-control-fd=77 is not an open file descriptor" $OUTFILE ||
     die "A closed control fd was not refused"
