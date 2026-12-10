@@ -76,6 +76,7 @@ Place, Suite 330, Boston, MA 02111-1307 USA
 #include "file_utils.h"
 #include "keyring_components.h"
 #include "keyring_plugins.h"
+#include "snapshot_backup.h"
 #include "sql_thd_internal_api.h"
 #include "xtrabackup.h"
 #include "xtrabackup_config.h"
@@ -1547,7 +1548,10 @@ bool backup_start(Backup_context &context) {
     }
   }
 
-  if (have_rocksdb && opt_rocksdb_checkpoint_max_age > 0) {
+  /* A snapshot backup created its RocksDB checkpoint before the hand-off,
+  so that the storage snapshot contains it. */
+  if (have_rocksdb && opt_rocksdb_checkpoint_max_age > 0 &&
+      !xb_snapshot_backup()) {
     int elapsed_time = 0, n = 0;
     do {
       using namespace std::chrono;
@@ -1573,7 +1577,7 @@ bool backup_start(Backup_context &context) {
               n < opt_rocksdb_checkpoint_max_count));
   }
 
-  if (have_rocksdb) {
+  if (have_rocksdb && !xb_snapshot_backup()) {
     context.myrocks_checkpoint.create(main_conn(), true);
   }
 
@@ -1740,7 +1744,9 @@ bool backup_finish(Backup_context &context) {
   }
 
   if (have_rocksdb) {
-    if (!backup_rocksdb_checkpoint(context, true)) {
+    /* The RocksDB files of a snapshot backup are the checkpoint inside the
+    storage snapshot; the live checkpoint is not copied. */
+    if (!xb_snapshot_backup() && !backup_rocksdb_checkpoint(context, true)) {
       return (false);
     }
     context.myrocks_checkpoint.remove();

@@ -27,6 +27,8 @@ small backup directory, the stash. */
 
 #include <string>
 
+struct Backup_context;
+
 /** Value of --snapshot-mode. */
 enum snapshot_mode_t {
   /** Not a snapshot backup. */
@@ -85,5 +87,24 @@ xtrabackup runs.
 @return false, after printing an error, if such a file sets a command */
 [[nodiscard]] bool xb_snapshot_check_command_sources(int argc, char **argv,
                                                      const char **groups);
+
+/** @return true if this --backup is a snapshot backup */
+inline bool xb_snapshot_backup() {
+  return opt_snapshot_mode != SNAPSHOT_MODE_NONE;
+}
+
+/** The hand-off of a snapshot backup, in place of the data file copy:
+create the RocksDB checkpoint, announce ready and wait for the snapshot.
+The redo copier must be running and the tablespaces loaded. On failure the
+abort path has run: the redo copier is stopped, the RocksDB checkpoint is
+removed and the server connections are closed, which releases the DDL
+lock.
+@param[in,out]  context  backup context
+@return false if the hand-off failed; the caller must exit */
+[[nodiscard]] bool xb_snapshot_backup_handoff(Backup_context &context);
+
+/** Report a complete snapshot backup to the snapshot taker. Call after the
+last file of the stash has been written. */
+void xb_snapshot_backup_done();
 
 #endif /* XTRABACKUP_SNAPSHOT_BACKUP_H */

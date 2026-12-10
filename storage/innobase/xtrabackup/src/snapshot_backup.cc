@@ -29,8 +29,14 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include <my_sys.h>
 
 #include <fil0fil.h>
+#include <sql/mysqld.h>
 
+#include "backup_conn.h"
+#include "backup_mysql.h"
+#include "redo_log.h"
+#include "snapshot_handoff.h"
 #include "xb0xb.h"
+#include "xtrabackup.h"
 
 snapshot_mode_t opt_snapshot_mode = SNAPSHOT_MODE_NONE;
 int opt_snapshot_control_fd = -1;
@@ -228,4 +234,84 @@ bool xb_snapshot_check_command_sources(int argc, char **argv,
   }
 
   return true;
+}
+
+/** The hand-off of this backup. Lives until the process exits, because the
+exit handler reports a late failure through it. */
+static Snapshot_handoff *snapshot_handoff = nullptr;
+
+/** Exit handler: xtrabackup leaves through exit() on most errors. If that
+happens after the hand-off started and before the backup is complete, tell
+the snapshot taker that the backup failed. The server releases the DDL lock
+and the RocksDB checkpoint when the connection drops. */
+static void snapshot_backup_at_exit() {
+  if (snapshot_handoff != nullptr) {
+    snapshot_handoff->fail(Snapshot_fail_reason::SERVER,
+                           "the backup failed after the hand-off started");
+  }
+}
+
+/** The abort path of a failed hand-off: stop the redo copier, remove the
+RocksDB checkpoint and release the DDL lock by closing the connections.
+The failure has already been reported to the snapshot taker.
+@param[in,out]  context         backup context
+@param[in]      has_checkpoint  true if the RocksDB checkpoint was created */
+static void snapshot_backup_abort(Backup_context &context,
+                                  bool has_checkpoint) {
+  context.redo_mgr->abort();
+
+  if (has_checkpoint) {
+    context.myrocks_checkpoint.remove();
+    context.myrocks_checkpoint.enable_file_deletions();
+  }
+
+  xb::close_connections();
+}
+
+bool xb_snapshot_backup_handoff(Backup_context &context) {
+  ut_a(xb_snapshot_backup());
+  ut_a(snapshot_handoff == nullptr);
+
+  auto transport = snapshot_transport_create();
+  if (transport == nullptr) {
+    return false;
+  }
+
+  snapshot_handoff = new Snapshot_handoff(std::move(transport));
+  atexit(snapshot_backup_at_exit);
+
+  /* The checkpoint must exist before the snapshot is taken, so that the
+  snapshot contains a consistent copy of the RocksDB files. File deletions
+  stay disabled until the WAL has been copied. */
+  if (have_rocksdb) {
+    context.myrocks_checkpoint.create(main_conn(), true);
+  }
+
+  Handoff_info info;
+  info.backup_id = get_backup_uuid(main_conn());
+  info.mode = opt_snapshot_mode;
+  info.from_lsn = context.redo_mgr->get_start_checkpoint_lsn();
+  info.timeout = opt_snapshot_timeout;
+  info.datadir = mysql_real_data_home;
+  Redo_Log_Data_Manager *redo_mgr = context.redo_mgr;
+  info.redo_failed = [redo_mgr]() { return redo_mgr->is_error(); };
+
+  if (!snapshot_handoff->handoff(info)) {
+    snapshot_backup_abort(context, have_rocksdb);
+    return false;
+  }
+
+  return true;
+}
+
+void xb_snapshot_backup_done() {
+  ut_a(snapshot_handoff != nullptr);
+
+  Finish_info info;
+  info.lsn_end = log_status.lsn;
+  info.binlog_file = log_status.filename;
+  info.binlog_pos = log_status.position;
+  info.gtid_executed = log_status.gtid_executed;
+
+  snapshot_handoff->done(info);
 }

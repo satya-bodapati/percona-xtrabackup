@@ -272,4 +272,10 @@ bool check_server_version(unsigned long version_number,
                           const char *version_comment,
                           const char *innodb_version);
 extern log_status_t log_status;
+
+/** Get the UUID of this backup, generating it on the first call. The same
+value is written to xtrabackup_info.
+@param[in]  connection  server connection
+@return the UUID, owned by the callee */
+const char *get_backup_uuid(MYSQL *connection);
 #endif

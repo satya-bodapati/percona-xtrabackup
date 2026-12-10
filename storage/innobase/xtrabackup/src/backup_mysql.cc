@@ -154,7 +154,7 @@ static xtrabackup::utils::time ftwrl_end_time = xtrabackup::utils::INVALID_TIME;
 
 /* UUID of the backup, gives same value until explicitly reset.
 Returned value should NOT be free()-d. */
-static const char *get_backup_uuid(MYSQL *connection) {
+const char *get_backup_uuid(MYSQL *connection) {
   if (!backup_uuid) {
     backup_uuid = read_mysql_one_value(connection, "SELECT UUID()");
   }

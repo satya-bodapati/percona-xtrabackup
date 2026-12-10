@@ -5001,7 +5001,13 @@ void xtrabackup_backup_func(void) {
   Backup_context backup_ctxt;
   backup_ctxt.redo_mgr = &redo_mgr;
 
-  xb_copy_data_files(redo_mgr, xb_dd_spaces);
+  if (!xb_snapshot_backup()) {
+    xb_copy_data_files(redo_mgr, xb_dd_spaces);
+  } else if (!xb_snapshot_backup_handoff(backup_ctxt)) {
+    /* The data files are not copied: they come from the storage snapshot
+    that an external party takes during the hand-off. */
+    exit(EXIT_FAILURE);
+  }
 
   if (changed_page_tracking) {
     pagetracking::deinit(changed_page_tracking);
@@ -5129,6 +5135,11 @@ void xtrabackup_backup_func(void) {
   }
 
   xtrabackup_destroy_datasinks();
+
+  /* The last byte of the stash has been written. */
+  if (xb_snapshot_backup()) {
+    xb_snapshot_backup_done();
+  }
 
   if (wait_throttle) {
     /* wait for io_watching_thread completion */
