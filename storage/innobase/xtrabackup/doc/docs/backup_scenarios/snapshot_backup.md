@@ -168,9 +168,12 @@ was taken, the snapshot stays, and is yours to delete; it carries the
 
 ## Restoring a snapshot backup
 
-1. Restore the volume from the snapshot and mount it as the data directory.
-   This is done with the tools of your storage; the snapshot ID is in
-   `xtrabackup_snapshot_info` and `xtrabackup_info`.
+1. Restore the snapshot to a new volume and mount it. This is done with the
+   tools of your storage; the snapshot ID is in `xtrabackup_snapshot_info`
+   and `xtrabackup_info`. Restore to a new volume or a new path, not over
+   the data directory of a running server: `--prepare` changes the
+   directory it is given, and must never be pointed at a data directory
+   that a server is using.
 
 2. Put the stash in the directory `.pxb_stash` inside that data directory.
 
