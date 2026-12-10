@@ -1233,6 +1233,11 @@ void Redo_Log_Data_Manager::copy_func() {
     error = true;
   }
 
+  DBUG_EXECUTE_IF("redo_copy_fail_at_stop", {
+    xb::error() << "DEBUG: failing the redo copy in its final drain";
+    error = true;
+  });
+
   destroy_thd(thd);
   my_thread_end();
 }
@@ -1279,6 +1284,17 @@ bool Redo_Log_Data_Manager::stop_at(lsn_t lsn, lsn_t checkpoint_lsn) {
   stop_lsn = lsn;
   os_event_set(event);
   thread.join();
+
+  /* The copy thread reports a failure only through this flag. The callers
+  poll it while the thread runs; a failure in the final drain, after the
+  last poll, would otherwise go unnoticed and leave a backup whose redo
+  ends before the LSN it claims. */
+  if (error) {
+    xb::error() << "log copying failed: the redo log was copied up to LSN "
+                << reader.get_scanned_lsn()
+                << ", but the backup needs it up to LSN " << lsn << ".";
+    return (false);
+  }
 
   archived_log_monitor.stop();
 
