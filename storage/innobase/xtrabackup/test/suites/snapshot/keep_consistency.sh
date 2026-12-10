@@ -49,7 +49,7 @@ sleep 3
 # the redo copied after the snapshot.
 snapshot_make_command $topdir/snap_cmd $topdir/snap 3
 
-xtrabackup --backup --snapshot-mode=keep \
+xtrabackup --backup --snapshot \
            --snapshot-command=$topdir/snap_cmd $SNAPSHOT_STREAM \
            > $topdir/stash.xbstream
 snapshot_extract_stash $topdir/stash.xbstream $topdir/stash

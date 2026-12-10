@@ -23,7 +23,7 @@ function refused()
     : > $topdir/refused.log
     vlog "===> expecting refusal '$message'"
     set +e
-    $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+    $XB_BIN $XB_ARGS --backup --snapshot \
         --snapshot-command=$topdir/snap_cmd "$@" \
         > $topdir/refused.xbstream 2> $topdir/refused.log
     local rc=$?
@@ -57,7 +57,7 @@ make_snap_cmd
 refused "is on the same device as the datadir" --target-dir=$topdir/stash
 
 vlog "The same server passes preflight when the stash is streamed"
-xtrabackup --backup --snapshot-mode=keep --snapshot-command=$topdir/snap_cmd \
+xtrabackup --backup --snapshot --snapshot-command=$topdir/snap_cmd \
            $SNAPSHOT_STREAM > $topdir/ok.xbstream
 [ -f $topdir/snap_cmd_ran ] || die "The snapshot command did not run"
 

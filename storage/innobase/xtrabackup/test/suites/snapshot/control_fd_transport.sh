@@ -30,7 +30,7 @@ function failed_handoff()
 
     vlog "===> scenario $scenario, expecting reason $reason"
     set +e
-    $DRIVER $scenario -- $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+    $DRIVER $scenario -- $XB_BIN $XB_ARGS --backup --snapshot \
         $SNAPSHOT_STREAM "$@" > $stream 2> $log
     local rc=$?
     set -e
@@ -52,7 +52,7 @@ function failed_handoff()
 }
 
 vlog "The peer answers done"
-$DRIVER done -- $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+$DRIVER done -- $XB_BIN $XB_ARGS --backup --snapshot \
     $SNAPSHOT_STREAM > $topdir/done.xbstream 2> $topdir/done.log ||
     { cat $topdir/done.log ; die "The backup failed in scenario done" ; }
 cat $topdir/done.log
@@ -84,12 +84,12 @@ failed_handoff bad_meta protocol
 failed_handoff wrong_state protocol
 
 vlog "A control fd that is not a socket is refused at start"
-run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot \
     $SNAPSHOT_STREAM --snapshot-control-fd=0 < /dev/null > /dev/null
 grep -q "snapshot-control-fd=0 is not a socket" $OUTFILE ||
     die "A control fd that is not a socket was not refused"
 
-run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot \
     $SNAPSHOT_STREAM --snapshot-control-fd=77 > /dev/null
 grep -q "snapshot-control-fd=77 is not an open file descriptor" $OUTFILE ||
     die "A closed control fd was not refused"

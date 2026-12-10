@@ -153,7 +153,7 @@ function snapshot_make_command()
 #!/bin/bash
 [ -n "\$PXB_BACKUP_ID" ] || exit 3
 [ -d "\$PXB_DATADIR" ] || exit 3
-[ "\$PXB_SNAPSHOT_MODE" = "keep" -o "\$PXB_SNAPSHOT_MODE" = "export" ] || exit 3
+[ "\$PXB_SNAPSHOT_MODE" = "keep" ] || exit 3
 mysqld_pid=\`cat $MYSQLD_PIDFILE\`
 kill -SIGSTOP \$mysqld_pid
 cp -a --reflink=auto "\$PXB_DATADIR" $dest

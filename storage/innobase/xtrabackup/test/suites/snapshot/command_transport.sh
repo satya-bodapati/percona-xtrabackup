@@ -40,7 +40,7 @@ function failed_backup()
 
     vlog "===> expecting failure '$reason': $@"
     set +e
-    $XB_BIN $XB_ARGS --backup --snapshot-mode=keep $SNAPSHOT_STREAM "$@" \
+    $XB_BIN $XB_ARGS --backup --snapshot $SNAPSHOT_STREAM "$@" \
         > $stream 2> $log
     local rc=$?
     set -e
@@ -139,7 +139,7 @@ make_command slow <<EOF
 echo \$\$ > $topdir/slow.pid
 sleep 600
 EOF
-$XB_BIN $XB_ARGS --backup --snapshot-mode=keep $SNAPSHOT_STREAM \
+$XB_BIN $XB_ARGS --backup --snapshot $SNAPSHOT_STREAM \
     --snapshot-command=$topdir/slow > $topdir/term.xbstream 2> $topdir/term.log &
 xb_pid=$!
 i=0
@@ -174,7 +174,7 @@ EOF
 make_command wait_ok <<EOF
 echo "\$PXB_SNAPSHOT_ID" > $topdir/waited_for
 EOF
-xtrabackup --backup --snapshot-mode=keep $SNAPSHOT_STREAM \
+xtrabackup --backup --snapshot $SNAPSHOT_STREAM \
            --snapshot-command=$topdir/good \
            --snapshot-wait-command=$topdir/wait_ok > $topdir/good.xbstream
 snapshot_extract_stash $topdir/good.xbstream $topdir/stash_good
@@ -187,6 +187,6 @@ vlog "A wait command that fails"
 make_command wait_fail <<EOF
 exit 2
 EOF
-run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot \
     $SNAPSHOT_STREAM --snapshot-command=$topdir/good \
     --snapshot-wait-command=$topdir/wait_fail > /dev/null

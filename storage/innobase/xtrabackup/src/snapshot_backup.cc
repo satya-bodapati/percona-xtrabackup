@@ -41,12 +41,11 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include "xb0xb.h"
 #include "xtrabackup.h"
 
+bool opt_snapshot = false;
 snapshot_mode_t opt_snapshot_mode = SNAPSHOT_MODE_NONE;
 int opt_snapshot_control_fd = -1;
 char *opt_snapshot_command = nullptr;
 uint opt_snapshot_timeout = SNAPSHOT_TIMEOUT_DEFAULT;
-char *opt_snapshot_mount_command = nullptr;
-char *opt_snapshot_delete_command = nullptr;
 char *opt_snapshot_wait_command = nullptr;
 
 bool xb_snapshot_parse_mode(const char *argument, snapshot_mode_t *mode) {
@@ -57,10 +56,6 @@ bool xb_snapshot_parse_mode(const char *argument, snapshot_mode_t *mode) {
     *mode = SNAPSHOT_MODE_KEEP;
     return true;
   }
-  if (strcasecmp(argument, "export") == 0) {
-    *mode = SNAPSHOT_MODE_EXPORT;
-    return true;
-  }
   return false;
 }
 
@@ -68,8 +63,6 @@ const char *xb_snapshot_mode_name(snapshot_mode_t mode) {
   switch (mode) {
     case SNAPSHOT_MODE_KEEP:
       return "keep";
-    case SNAPSHOT_MODE_EXPORT:
-      return "export";
     case SNAPSHOT_MODE_NONE:
       break;
   }
@@ -107,9 +100,8 @@ bool xb_snapshot_check_command(const char *option, const char *path) {
 
 /** The command options, as they are spelled in a config file or on the
 command line once dashes and underscores are made equal. */
-static const char *const snapshot_command_options[] = {
-    "snapshot-command", "snapshot-mount-command", "snapshot-delete-command",
-    "snapshot-wait-command"};
+static const char *const snapshot_command_options[] = {"snapshot-command",
+                                                       "snapshot-wait-command"};
 
 /** Match an argument of the form --name[=value] against a command option.
 Underscores and dashes in the name are equivalent, as for every option.

@@ -85,7 +85,7 @@ struct Snapshot_result {
 struct Handoff_info {
   /** UUID of this backup. */
   std::string backup_id;
-  /** keep or export. */
+  /** Kind of snapshot backup. */
   snapshot_mode_t mode{SNAPSHOT_MODE_NONE};
   /** Checkpoint LSN at which the redo copier started. */
   uint64_t from_lsn{0};
@@ -132,17 +132,10 @@ class Snapshot_transport {
   @return false on abort, timeout or a lost peer; see last_reason() */
   virtual bool handoff(const Handoff_info &info, Snapshot_result *out) = 0;
 
-  /** export mode only: obtain the path where the datadir of the snapshot
-  can be read.
-  @param[in]  snap  the accepted snapshot
-  @param[out] path  absolute path
-  @return false on failure; see last_reason() */
-  virtual bool mount(const Snapshot_result &snap, std::string *path) = 0;
-
-  /** keep mode: wait until the storage provider reports the snapshot
-  complete, if the transport has a way to ask. Called after the stash is
-  written and before finish(). The hand-off timeout does not apply: a first
-  snapshot of a large volume can take hours to complete.
+  /** Wait until the storage provider reports the snapshot complete, if the
+  transport has a way to ask. Called after the stash is written and before
+  finish(). The hand-off timeout does not apply: a first snapshot of a large
+  volume can take hours to complete.
   @param[in]  snap  the accepted snapshot
   @return false if the snapshot did not complete; see last_reason() */
   virtual bool wait_complete(const Snapshot_result &snap [[maybe_unused]]) {
@@ -203,12 +196,6 @@ stream socket.
 @return true if usable */
 [[nodiscard]] bool snapshot_control_fd_check(int fd, std::string *error);
 
-/** Check the path of a mounted snapshot: absolute, up to 4095 printable
-ASCII bytes.
-@param[in]  path  path as reported
-@return true if valid */
-[[nodiscard]] bool snapshot_mount_path_is_valid(const std::string &path);
-
 /** The hand-off state machine. It owns the transport, enforces the order of
 the steps and keeps what the stash metadata needs. */
 class Snapshot_handoff {
@@ -227,13 +214,8 @@ class Snapshot_handoff {
   failure has been reported to the peer */
   [[nodiscard]] bool handoff(const Handoff_info &info);
 
-  /** FINISHING, export mode: get the readable path of the snapshot.
-  @param[out] path  absolute path
-  @return false on failure; the state is then FAILED */
-  [[nodiscard]] bool mount(std::string *path);
-
-  /** FINISHING to DONE: in keep mode wait for the snapshot to complete,
-  then report success.
+  /** FINISHING to DONE: wait for the snapshot to complete, then report
+  success.
   @param[in]  info  outcome; backup_id and snapshot_id are filled in here
   @return false if the snapshot did not complete; the state is then FAILED */
   [[nodiscard]] bool done(Finish_info info);

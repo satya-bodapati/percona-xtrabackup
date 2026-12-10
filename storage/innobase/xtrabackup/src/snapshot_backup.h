@@ -29,17 +29,19 @@ small backup directory, the stash. */
 
 struct Backup_context;
 
-/** Value of --snapshot-mode. */
+/** Kind of snapshot backup. It is written to the stash metadata and told
+to the snapshot taker. */
 enum snapshot_mode_t {
   /** Not a snapshot backup. */
   SNAPSHOT_MODE_NONE = 0,
   /** The data stays in the snapshot; the backup is snapshot plus stash. */
-  SNAPSHOT_MODE_KEEP,
-  /** xtrabackup copies the data files out of the snapshot. */
-  SNAPSHOT_MODE_EXPORT
+  SNAPSHOT_MODE_KEEP
 };
 
-/** --snapshot-mode; SNAPSHOT_MODE_NONE when not given. */
+/** --snapshot: take a snapshot backup. */
+extern bool opt_snapshot;
+/** Kind of snapshot backup; SNAPSHOT_MODE_NONE without --snapshot. Only
+keep is available: the data stays in the snapshot. */
 extern snapshot_mode_t opt_snapshot_mode;
 /** --snapshot-control-fd: inherited socket for the hand-off; -1 when not
 given. */
@@ -48,11 +50,6 @@ extern int opt_snapshot_control_fd;
 extern char *opt_snapshot_command;
 /** --snapshot-timeout: seconds to wait in the hand-off. */
 extern uint opt_snapshot_timeout;
-/** --snapshot-mount-command: prints where the snapshot's datadir is
-readable. */
-extern char *opt_snapshot_mount_command;
-/** --snapshot-delete-command: run after a verified export. */
-extern char *opt_snapshot_delete_command;
 /** --snapshot-wait-command: returns when the snapshot is complete. */
 extern char *opt_snapshot_wait_command;
 
@@ -64,8 +61,8 @@ extern std::string xb_snapshot_doublewrite_dir_rel;
 /** Default of --snapshot-timeout, in seconds. */
 constexpr uint SNAPSHOT_TIMEOUT_DEFAULT = 300;
 
-/** Parse the argument of --snapshot-mode.
-@param[in]  argument  option value
+/** Parse the name of a snapshot mode, as stored in the stash metadata.
+@param[in]  argument  mode name
 @param[out] mode      parsed mode
 @return false if the value is not a known mode */
 [[nodiscard]] bool xb_snapshot_parse_mode(const char *argument,
@@ -74,7 +71,7 @@ constexpr uint SNAPSHOT_TIMEOUT_DEFAULT = 300;
 /** @return the name of a snapshot mode as used on the command line */
 const char *xb_snapshot_mode_name(snapshot_mode_t mode);
 
-/** Check a command given to one of the --snapshot-*-command options: the
+/** Check a command given to --snapshot-command or --snapshot-wait-command: the
 path must be absolute and name an existing regular file that the current
 user can execute.
 @param[in]  option  option name without dashes, for the message

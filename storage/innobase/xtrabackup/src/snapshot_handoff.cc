@@ -43,8 +43,6 @@ static constexpr size_t SNAPSHOT_VALUE_MAX = 255;
 static constexpr size_t SNAPSHOT_KEY_MAX = 64;
 /** Most metadata pairs one snapshot can report. */
 static constexpr size_t SNAPSHOT_METADATA_MAX = 32;
-/** Longest path of a mounted snapshot, in bytes. */
-static constexpr size_t SNAPSHOT_PATH_MAX = 4095;
 
 const char *snapshot_fail_reason_code(Snapshot_fail_reason reason) {
   switch (reason) {
@@ -126,11 +124,6 @@ bool snapshot_metadata_add(Snapshot_result *result, const std::string &key,
   return true;
 }
 
-bool snapshot_mount_path_is_valid(const std::string &path) {
-  return !path.empty() && path[0] == '/' && path.size() <= SNAPSHOT_PATH_MAX &&
-         is_printable_ascii(path);
-}
-
 Snapshot_handoff::Snapshot_handoff(
     std::unique_ptr<Snapshot_transport> transport)
     : m_transport(std::move(transport)) {}
@@ -177,30 +170,10 @@ bool Snapshot_handoff::handoff(const Handoff_info &info) {
   return true;
 }
 
-bool Snapshot_handoff::mount(std::string *path) {
-  ut_a(m_state == Snapshot_state::FINISHING);
-  ut_a(m_info.mode == SNAPSHOT_MODE_EXPORT);
-
-  std::string reported;
-  if (!m_transport->mount(m_result, &reported)) {
-    fail(m_transport->last_reason(), m_transport->last_message());
-    return false;
-  }
-  if (!snapshot_mount_path_is_valid(reported)) {
-    fail(Snapshot_fail_reason::PROTOCOL,
-         "the path of the mounted snapshot is not a valid absolute path");
-    return false;
-  }
-
-  *path = reported;
-  return true;
-}
-
 bool Snapshot_handoff::done(Finish_info info) {
   ut_a(m_state == Snapshot_state::FINISHING);
 
-  if (m_info.mode == SNAPSHOT_MODE_KEEP &&
-      !m_transport->wait_complete(m_result)) {
+  if (!m_transport->wait_complete(m_result)) {
     fail(m_transport->last_reason(), m_transport->last_message());
     return false;
   }
@@ -574,8 +547,6 @@ class Snapshot_transport_command : public Snapshot_transport {
     m_env = {
         "PXB_BACKUP_ID=" + info.backup_id, "PXB_DATADIR=" + info.datadir,
         std::string("PXB_SNAPSHOT_MODE=") + xb_snapshot_mode_name(info.mode)};
-    m_mode = info.mode;
-    m_timeout = info.timeout;
 
     std::string output;
     Snapshot_command command(opt_snapshot_command, m_env);
@@ -616,29 +587,6 @@ class Snapshot_transport_command : public Snapshot_transport {
     return true;
   }
 
-  bool mount(const Snapshot_result &, std::string *path) override {
-    if (opt_snapshot_mount_command == nullptr) {
-      return fail(Snapshot_fail_reason::PROTOCOL,
-                  "--snapshot-mode=export needs --snapshot-mount-command");
-    }
-
-    std::string output;
-    Snapshot_command command(opt_snapshot_mount_command, m_env);
-    if (!command.run(m_timeout, nullptr, &output)) {
-      return fail(command.reason(),
-                  "--snapshot-mount-command " + command.message());
-    }
-
-    const auto lines = snapshot_output_lines(output);
-    if (lines.size() != 1) {
-      return fail(Snapshot_fail_reason::PROTOCOL,
-                  "--snapshot-mount-command must print exactly one line, "
-                  "the path of the data directory in the snapshot");
-    }
-    *path = lines.back();
-    return true;
-  }
-
   bool wait_complete(const Snapshot_result &) override {
     if (opt_snapshot_wait_command == nullptr) {
       return true;
@@ -656,36 +604,15 @@ class Snapshot_transport_command : public Snapshot_transport {
     return true;
   }
 
-  void finish(bool ok, const Finish_info &info) override {
-    /* The delete command runs after a verified export, and after a failure
-    that left a snapshot behind. */
-    const bool remove_snapshot = opt_snapshot_delete_command != nullptr &&
-                                 !info.snapshot_id.empty() &&
-                                 (!ok || m_mode == SNAPSHOT_MODE_EXPORT);
-
-    if (!remove_snapshot) {
-      return;
-    }
-
-    xb::info() << "Deleting snapshot '" << info.snapshot_id << "': running "
-               << opt_snapshot_delete_command;
-
-    std::string output;
-    Snapshot_command command(opt_snapshot_delete_command, m_env);
-    if (!command.run(m_timeout, nullptr, &output)) {
-      xb::warn() << "--snapshot-delete-command " << command.message()
-                 << ". Snapshot '" << info.snapshot_id
-                 << "' may have to be deleted by hand.";
-    }
+  void finish(bool, const Finish_info &) override {
+    /* The command has returned long ago; there is nobody to tell. A
+    snapshot left behind by a failed backup carries the PXB_BACKUP_ID its
+    command was given, and is the user's to delete. */
   }
 
  private:
   /** Environment additions for the commands. */
   std::vector<std::string> m_env;
-  /** keep or export. */
-  snapshot_mode_t m_mode{SNAPSHOT_MODE_NONE};
-  /** Hand-off timeout, also the limit of the mount and delete commands. */
-  unsigned m_timeout{0};
 };
 
 /** Longest line on the control fd, in bytes, newline included. */
@@ -832,12 +759,6 @@ class Snapshot_transport_fd : public Snapshot_transport {
     /* Step 4: finishing */
     return send_line("{\"v\":1,\"state\":\"finishing\",\"snapshot_id\":" +
                      snapshot_json_string(out->snapshot_id) + "}");
-  }
-
-  bool mount(const Snapshot_result &, std::string *) override {
-    return fail(Snapshot_fail_reason::PROTOCOL,
-                "--snapshot-mode=export is not available with "
-                "--snapshot-control-fd");
   }
 
   void finish(bool ok, const Finish_info &info) override {
@@ -1005,11 +926,6 @@ class Snapshot_transport_debug_sync : public Snapshot_transport {
     out->snapshot_id = "debug-sync-snapshot";
     out->metadata["provider"] = "debug-sync";
     return true;
-  }
-
-  bool mount(const Snapshot_result &, std::string *) override {
-    return fail(Snapshot_fail_reason::PROTOCOL,
-                "the test transport cannot mount a snapshot");
   }
 
   void finish(bool ok, const Finish_info &info) override {

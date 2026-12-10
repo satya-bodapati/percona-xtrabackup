@@ -23,7 +23,7 @@ function failed_handoff()
     local message=$2
     local dir=$topdir/xb_tmp
 
-    $XB_BIN $XB_ARGS --backup --snapshot-mode=keep \
+    $XB_BIN $XB_ARGS --backup --snapshot \
         --snapshot-command=/bin/true --debug-sync=snapshot_handoff \
         --debug=d,$keyword $SNAPSHOT_STREAM \
         > $topdir/$keyword.xbstream 2> $topdir/$keyword.log &
