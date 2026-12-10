@@ -128,6 +128,10 @@ class Myrocks_checkpoint {
   /* remove checkpoint */
   void remove() const;
 
+  /** @return the directory of the checkpoint, relative to the datadir of the
+  server; empty before create() */
+  const std::string &dir() const { return checkpoint_dir; }
+
   /* enable file deletions */
   void enable_file_deletions() const;
 

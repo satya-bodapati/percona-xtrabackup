@@ -66,6 +66,12 @@ grep -q 'RECV: {"v":1,"state":"done","backup_id":"[0-9a-f-]*","snapshot_id":"fd-
      $topdir/done.log || die "Unexpected done line"
 [ -f $topdir/stash_done/xtrabackup_info ] ||
     die "The successful backup has no xtrabackup_info"
+grep -qx "transport = control-fd" $topdir/stash_done/xtrabackup_snapshot_info ||
+    die "xtrabackup_snapshot_info does not name the control fd transport"
+grep -qx "meta.provider = test" $topdir/stash_done/xtrabackup_snapshot_info ||
+    die "The metadata sent on the control fd is not in the stash"
+grep -q "snapshot-control-fd=\.\.\." $topdir/stash_done/xtrabackup_info ||
+    die "The control fd number is not masked in tool_command"
 
 # The coordinates sent to the peer are the ones in the stash
 binlog_file=`awk '{print $1}' $topdir/stash_done/xtrabackup_binlog_info`

@@ -183,6 +183,55 @@ snapshot_extract_stash $topdir/good.xbstream $topdir/stash_good
 grep -q "^snap-[0-9a-f-]*$" $topdir/waited_for ||
     die "The wait command did not get PXB_SNAPSHOT_ID"
 
+vlog "The stash metadata describes the snapshot"
+info=$topdir/stash_good/xtrabackup_snapshot_info
+cat $info
+snap_id=`cat $topdir/waited_for`
+uuid=${snap_id#snap-}
+for line in "version = 1" "mode = keep" "backup_uuid = $uuid" \
+            "snapshot_id = $snap_id" "transport = command" \
+            "datadir = $MYSQLD_DATADIR" "meta.provider = test" \
+            "meta.region = eu-west-1" ; do
+    grep -qx -- "$line/\?" $info || die "xtrabackup_snapshot_info lacks '$line'"
+done
+grep -q "^ready_time = 20[0-9-]*T[0-9:]*Z$" $info || die "No ready_time"
+grep -q "^done_time = 20[0-9-]*T[0-9:]*Z$" $info || die "No done_time"
+grep -q "^rocksdb_checkpoint" $info &&
+    die "rocksdb_checkpoint recorded on a server without MyRocks"
+
+from_lsn=`get_field $info from_lsn`
+lsn_end=`get_field $info lsn_end`
+[ "$from_lsn" -le "$lsn_end" ] || die "from_lsn $from_lsn is after lsn_end $lsn_end"
+[ "$lsn_end" = "`get_field $topdir/stash_good/xtrabackup_checkpoints last_lsn`" ] ||
+    die "lsn_end differs from last_lsn in xtrabackup_checkpoints"
+[ "`get_field $topdir/stash_good/xtrabackup_checkpoints backup_type`" = "full-backuped" ] ||
+    die "backup_type changed"
+
+grep -qx "snapshot_mode = keep" $topdir/stash_good/xtrabackup_info ||
+    die "xtrabackup_info lacks snapshot_mode"
+grep -qx "snapshot_id = $snap_id" $topdir/stash_good/xtrabackup_info ||
+    die "xtrabackup_info lacks snapshot_id"
+[ "`get_field $topdir/stash_good/xtrabackup_info uuid`" = "$uuid" ] ||
+    die "The uuid in xtrabackup_info differs from backup_uuid"
+grep -qx "innodb_doublewrite_dir=\." $topdir/stash_good/backup-my.cnf ||
+    die "backup-my.cnf lacks innodb_doublewrite_dir"
+
+vlog "No command path is stored in the stash"
+if grep -r -l -a -e "$topdir/good" -e "$topdir/wait_ok" $topdir/stash_good ; then
+    die "A command path was written into the stash"
+fi
+grep -q "snapshot-command=\.\.\." $topdir/stash_good/xtrabackup_info ||
+    die "The command path is not masked in tool_command"
+
+vlog "An ordinary backup has none of this"
+xtrabackup --backup --target-dir=$topdir/ordinary
+[ ! -f $topdir/ordinary/xtrabackup_snapshot_info ] ||
+    die "An ordinary backup wrote xtrabackup_snapshot_info"
+grep -q "^snapshot_" $topdir/ordinary/xtrabackup_info &&
+    die "xtrabackup_info of an ordinary backup mentions a snapshot"
+grep -q "doublewrite" $topdir/ordinary/backup-my.cnf &&
+    die "backup-my.cnf of an ordinary backup has innodb_doublewrite_dir"
+
 vlog "A wait command that fails"
 make_command wait_fail <<EOF
 exit 2

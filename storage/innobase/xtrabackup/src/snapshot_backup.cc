@@ -35,9 +35,11 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include <sql/mysqld.h>
 
 #include "backup_conn.h"
+#include "backup_copy.h"
 #include "backup_mysql.h"
 #include "redo_log.h"
 #include "snapshot_handoff.h"
+#include "snapshot_info.h"
 #include "xb0xb.h"
 #include "xtrabackup.h"
 
@@ -520,6 +522,36 @@ bool xb_snapshot_backup_handoff(Backup_context &context) {
   }
 
   return true;
+}
+
+bool xb_snapshot_backup_write_info(const Backup_context &context) {
+  ut_a(snapshot_handoff != nullptr);
+  ut_a(snapshot_handoff->state() == Snapshot_state::FINISHING);
+
+  Snapshot_info info;
+  info.mode = opt_snapshot_mode;
+  info.backup_uuid = snapshot_handoff->info().backup_id;
+  info.snapshot_id = snapshot_handoff->result().snapshot_id;
+  info.transport = snapshot_handoff->transport_name();
+  info.from_lsn = snapshot_handoff->info().from_lsn;
+  info.lsn_end = log_status.lsn;
+  info.ready_time = snapshot_handoff->ready_time();
+  info.done_time = snapshot_handoff->done_time();
+  info.datadir = snapshot_handoff->info().datadir;
+  if (have_rocksdb) {
+    info.rocksdb_checkpoint = context.myrocks_checkpoint.dir();
+  }
+  info.metadata = snapshot_handoff->result().metadata;
+
+  const std::string text = info.serialize();
+  return backup_file_print(XTRABACKUP_SNAPSHOT_INFO, text.c_str(), text.size());
+}
+
+std::string xb_snapshot_backup_id() {
+  if (snapshot_handoff == nullptr) {
+    return "";
+  }
+  return snapshot_handoff->result().snapshot_id;
 }
 
 bool xb_snapshot_backup_done() {

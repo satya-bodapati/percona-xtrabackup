@@ -59,6 +59,7 @@ Place, Suite 330, Boston, MA 02111-1307 USA
 #include "mysqld.h"
 #include "os0event.h"
 #include "rpl_log_encryption.h"
+#include "snapshot_backup.h"
 #include "space_map.h"
 #include "strmake.h"
 #include "typelib.h"
@@ -1752,6 +1753,18 @@ char *get_xtrabackup_info(MYSQL *connection) {
     }
   }
 
+  /* A snapshot backup names its snapshot here too. Ordinary backups keep
+  the file as it was. */
+  if (xb_snapshot_backup()) {
+    char *tmp = NULL;
+    int ret2 = asprintf(&tmp, "%ssnapshot_mode = %s\nsnapshot_id = %s\n",
+                        result, xb_snapshot_mode_name(opt_snapshot_mode),
+                        xb_snapshot_backup_id().c_str());
+    ut_a(ret2 >= 0);
+    free(result);
+    result = tmp;
+  }
+
   free(server_version);
   return result;
 }
@@ -2048,6 +2061,12 @@ bool write_backup_config_file() {
   }
   s << "master_key_id=" << Encryption::get_master_key_id() << "\n";
 
+  /* --prepare of a snapshot backup repairs torn pages from the doublewrite
+  files, and must know where the server kept them. */
+  if (xb_snapshot_backup()) {
+    s << "innodb_doublewrite_dir=" << xb_snapshot_doublewrite_dir_rel << "\n";
+  }
+
   return backup_file_print("backup-my.cnf", s.str().c_str(), s.tellp());
 }
 
@@ -2085,6 +2104,23 @@ static char *make_argv(char *buf, size_t len, int argc, char **argv) {
     }
     if (strncmp(*argv, "--transition_key", strlen("--transition_key")) == 0) {
       arg = "--transition_key=...";
+    }
+    /* Command paths and the control fd of a snapshot backup are never
+    stored in the backup: a backup directory must not be able to name a
+    program to run. */
+    static const char *const snapshot_options[] = {
+        "--snapshot-command",      "--snapshot_command",
+        "--snapshot-wait-command", "--snapshot_wait_command",
+        "--snapshot-control-fd",   "--snapshot_control_fd"};
+    static const char *const snapshot_masked[] = {
+        "--snapshot-command=...",      "--snapshot_command=...",
+        "--snapshot-wait-command=...", "--snapshot_wait_command=...",
+        "--snapshot-control-fd=...",   "--snapshot_control_fd=..."};
+    for (size_t i = 0; i < array_elements(snapshot_options); i++) {
+      if (strncmp(*argv, snapshot_options[i], strlen(snapshot_options[i])) ==
+          0) {
+        arg = snapshot_masked[i];
+      }
     }
     left -= snprintf(buf + len - left, left, "%s%c", arg, argc > 1 ? ' ' : 0);
     ++argv;

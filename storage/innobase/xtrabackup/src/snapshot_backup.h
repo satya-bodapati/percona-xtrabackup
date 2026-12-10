@@ -105,6 +105,17 @@ lock.
 @return false if the hand-off failed; the caller must exit */
 [[nodiscard]] bool xb_snapshot_backup_handoff(Backup_context &context);
 
+/** Write xtrabackup_snapshot_info, the file that marks the backup as the
+stash of a snapshot backup. Call after the consistency point is known and
+immediately before xtrabackup_info is written.
+@param[in]  context  backup context
+@return false if the file could not be written */
+[[nodiscard]] bool xb_snapshot_backup_write_info(const Backup_context &context);
+
+/** @return the ID of the snapshot of this backup; empty before the
+hand-off has succeeded */
+std::string xb_snapshot_backup_id();
+
 /** Report a complete snapshot backup to the snapshot taker. Call after the
 last file of the stash has been written. In keep mode this first waits for
 the snapshot to be reported complete, if a wait command was given.

@@ -1765,6 +1765,12 @@ bool backup_finish(Backup_context &context) {
     return (false);
   }
 
+  /* xtrabackup_info stays the last file: a stash without it is
+  incomplete. */
+  if (xb_snapshot_backup() && !xb_snapshot_backup_write_info(context)) {
+    return (false);
+  }
+
   /* The backup is finished. Both the xtrabackup_info file and the history
   record carry the time it finished, so it is read here rather than by
   whichever of the two happens to be written first. */

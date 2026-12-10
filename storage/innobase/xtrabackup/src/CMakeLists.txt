@@ -112,6 +112,7 @@ MYSQL_ADD_EXECUTABLE(xtrabackup
   redo_log.cc
   snapshot_backup.cc
   snapshot_handoff.cc
+  snapshot_info.cc
   snapshot_prepare.cc
   ${CMAKE_SOURCE_DIR}/sql-common/client_authentication.cc
   )
