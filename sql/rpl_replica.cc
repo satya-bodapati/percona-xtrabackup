@@ -9571,9 +9571,11 @@ int reset_slave(THD *thd, Master_info *mi, bool reset_all) {
     bool is_default =
         !strcmp(mi->get_channel(), channel_map.get_default_channel());
 
+#ifndef XTRABACKUP
     rpl_acf_configuration_handler->delete_channel_status(
         mi->get_channel(),
         Rpl_acf_status_configuration::SOURCE_CONNECTION_AUTO_FAILOVER);
+#endif /* !XTRABACKUP */
 
     // delete_mi will call mi->channel_unlock in case it succeeds
     if (channel_map.delete_mi(mi->get_channel())) {
@@ -10125,6 +10127,7 @@ static bool change_applier_receiver_options(THD *thd, LEX_SOURCE_INFO *lex_mi,
         CHANGE REPLICATION SOURCE command status to group replication group
         members.
       */
+#ifndef XTRABACKUP
       if (rpl_acf_configuration_handler->send_channel_status_and_version_data(
               mi->get_channel(),
               Rpl_acf_status_configuration::SOURCE_CONNECTION_AUTO_FAILOVER,
@@ -10134,6 +10137,7 @@ static bool change_applier_receiver_options(THD *thd, LEX_SOURCE_INFO *lex_mi,
         mi->unset_source_connection_auto_failover();
         return true;
       }
+#endif /* !XTRABACKUP */
 
       /*
         If IO thread is running and the monitoring thread is not, start
@@ -10167,6 +10171,7 @@ static bool change_applier_receiver_options(THD *thd, LEX_SOURCE_INFO *lex_mi,
         CHANGE REPLICATION SOURCE command status to group replication group
         members.
       */
+#ifndef XTRABACKUP
       if (rpl_acf_configuration_handler->send_channel_status_and_version_data(
               mi->get_channel(),
               Rpl_acf_status_configuration::SOURCE_CONNECTION_AUTO_FAILOVER,
@@ -10175,6 +10180,7 @@ static bool change_applier_receiver_options(THD *thd, LEX_SOURCE_INFO *lex_mi,
                  mi->get_channel());
         return true;
       }
+#endif /* !XTRABACKUP */
     }
   }
 

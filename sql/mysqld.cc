@@ -1564,7 +1564,9 @@ Le_creator le_creator;
 
 Rpl_global_filter rpl_global_filter;
 Rpl_filter *binlog_filter;
+#ifndef XTRABACKUP
 Rpl_acf_configuration_handler *rpl_acf_configuration_handler = nullptr;
+#endif /* !XTRABACKUP */
 Source_IO_monitor *rpl_source_io_monitor = nullptr;
 Udf_load_service udf_load_service;
 
@@ -2811,8 +2813,10 @@ static void clean_up(bool print_message) {
   udf_load_service.deinit();
   delete rpl_source_io_monitor;
   rpl_source_io_monitor = nullptr;
+#ifndef XTRABACKUP
   delete rpl_acf_configuration_handler;
   rpl_acf_configuration_handler = nullptr;
+#endif /* !XTRABACKUP */
   delete rpl_opt_tracker;
   rpl_opt_tracker = nullptr;
 
@@ -8931,10 +8935,12 @@ static int init_server_components() {
 #endif
     locked_in_memory = false;
 
+#ifndef XTRABACKUP
   rpl_acf_configuration_handler = new Rpl_acf_configuration_handler();
   if (rpl_acf_configuration_handler->init()) {
     unireg_abort(MYSQLD_ABORT_EXIT);
   }
+#endif /* !XTRABACKUP */
   rpl_source_io_monitor = new Source_IO_monitor();
   udf_load_service.init();
 

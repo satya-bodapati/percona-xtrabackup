@@ -24,6 +24,12 @@
 #ifndef RPL_ASYNC_CONN_FAILOVER_CONFIGURATION_PROPAGATION_INCLUDED
 #define RPL_ASYNC_CONN_FAILOVER_CONFIGURATION_PROPAGATION_INCLUDED
 
+/* xtrabackup is built without protobuf, and never creates this handler: it is
+created only by mysqld in init_server_components(). The classes are not
+declared in the xtrabackup build, so that any new use of them is a compile
+error there and has to be guarded with XTRABACKUP as well. */
+#ifndef XTRABACKUP
+
 #include <map>
 #include <string>
 #include <vector>
@@ -468,5 +474,7 @@ class Rpl_acf_configuration_handler {
       const protobuf_replication_asynchronous_connection_failover::
           SourceAndManagedAndStatusList &configuration);
 };
+
+#endif /* !XTRABACKUP */
 
 #endif /* RPL_ASYNC_CONN_FAILOVER_CONFIGURATION_PROPAGATION_INCLUDED */

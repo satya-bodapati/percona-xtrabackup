@@ -141,11 +141,6 @@ IF(NOT APPLE)
   ENDIF()
 ENDIF()
 
- # We depend on protobuf because of the mysqlx plugin and replication.
- IF(UNIX_INSTALL_RPATH_ORIGIN_PRIV_LIBDIR)
-   ADD_INSTALL_RPATH_FOR_PROTOBUF(xtrabackup)
- ENDIF()
-
  # KMIP depend on boost
  INCLUDE_DIRECTORIES(SYSTEM
         ${BOOST_PATCHES_DIR}

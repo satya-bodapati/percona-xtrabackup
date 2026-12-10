@@ -777,9 +777,11 @@ int Source_IO_monitor::save_group_members(
     Send replication_asynchronous_connection_failover data to group replication
     group members.
   */
+#ifndef XTRABACKUP
   if (rpl_acf_configuration_handler->send_failover_data(table_op)) {
     return 1;
   }
+#endif /* !XTRABACKUP */
 
   return 0;
 }
