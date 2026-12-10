@@ -4686,15 +4686,84 @@ static void xb_probe_read_request_cost() {
                 "combined";
 }
 
-void xtrabackup_backup_func(void) {
-  MY_STAT stat_info;
+/** Copy the InnoDB data files with --parallel threads and wait for them.
+Exits if a data file cannot be copied or if the redo copier fails
+meanwhile.
+@param[in]  redo_mgr      redo copier, polled for errors during the copy
+@param[in]  xb_dd_spaces  tablespace IDs known to the data dictionary, or
+                          nullptr to copy every tablespace found */
+static void xb_copy_data_files(
+    Redo_Log_Data_Manager &redo_mgr,
+    std::shared_ptr<xb::backup::dd_space_ids> xb_dd_spaces) {
   uint i;
   uint count;
   ib_mutex_t count_mutex;
   data_thread_ctxt_t *data_threads;
+  bool data_copying_error = false;
+
+  ut_a(xtrabackup_parallel > 0);
+
+  if (xtrabackup_parallel > 1) {
+    xb::info() << "Starting " << xtrabackup_parallel
+               << " threads for parallel data files transfer";
+  }
+
+  xb_probe_read_request_cost();
+
+  auto it = datafiles_iter_new(xb_dd_spaces);
+  if (it == NULL) {
+    xb::error() << "datafiles_iter_new() failed.";
+    exit(EXIT_FAILURE);
+  }
+
+  debug_sync_thread("before_file_copy");
+
+  /* Create data copying threads */
+  data_threads = (data_thread_ctxt_t *)ut::malloc_withkey(
+      UT_NEW_THIS_FILE_PSI_KEY,
+      sizeof(data_thread_ctxt_t) * xtrabackup_parallel);
+  count = xtrabackup_parallel;
+  mutex_create(LATCH_ID_XTRA_COUNT_MUTEX, &count_mutex);
+
+  for (i = 0; i < (uint)xtrabackup_parallel; i++) {
+    data_threads[i].it = it;
+    data_threads[i].num = i + 1;
+    data_threads[i].count = &count;
+    data_threads[i].count_mutex = &count_mutex;
+    data_threads[i].error = &data_copying_error;
+    os_thread_create(PFS_NOT_INSTRUMENTED, i, data_copy_thread_func,
+                     data_threads + i)
+        .start();
+  }
+
+  /* Wait for threads to exit */
+  while (1) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    mutex_enter(&count_mutex);
+    if (count == 0) {
+      mutex_exit(&count_mutex);
+      break;
+    }
+    if (redo_mgr.is_error()) {
+      xb::error() << "log copying failed.";
+      exit(EXIT_FAILURE);
+    }
+    mutex_exit(&count_mutex);
+  }
+
+  mutex_free(&count_mutex);
+  ut::free(data_threads);
+  datafiles_iter_free(it);
+
+  if (data_copying_error) {
+    exit(EXIT_FAILURE);
+  }
+}
+
+void xtrabackup_backup_func(void) {
+  MY_STAT stat_info;
 
   recv_is_making_a_backup = true;
-  bool data_copying_error = false;
   std::shared_ptr<xb::backup::dd_space_ids> xb_dd_spaces;
   init_mysql_environment();
 
@@ -4929,70 +4998,14 @@ void xtrabackup_backup_func(void) {
     }
   }
 
-  ut_a(xtrabackup_parallel > 0);
+  Backup_context backup_ctxt;
+  backup_ctxt.redo_mgr = &redo_mgr;
 
-  if (xtrabackup_parallel > 1) {
-    xb::info() << "Starting " << xtrabackup_parallel
-               << " threads for parallel data files transfer";
-  }
-
-  xb_probe_read_request_cost();
-
-  auto it = datafiles_iter_new(xb_dd_spaces);
-  if (it == NULL) {
-    xb::error() << "datafiles_iter_new() failed.";
-    exit(EXIT_FAILURE);
-  }
-
-  debug_sync_thread("before_file_copy");
-
-  /* Create data copying threads */
-  data_threads = (data_thread_ctxt_t *)ut::malloc_withkey(
-      UT_NEW_THIS_FILE_PSI_KEY,
-      sizeof(data_thread_ctxt_t) * xtrabackup_parallel);
-  count = xtrabackup_parallel;
-  mutex_create(LATCH_ID_XTRA_COUNT_MUTEX, &count_mutex);
-
-  for (i = 0; i < (uint)xtrabackup_parallel; i++) {
-    data_threads[i].it = it;
-    data_threads[i].num = i + 1;
-    data_threads[i].count = &count;
-    data_threads[i].count_mutex = &count_mutex;
-    data_threads[i].error = &data_copying_error;
-    os_thread_create(PFS_NOT_INSTRUMENTED, i, data_copy_thread_func,
-                     data_threads + i)
-        .start();
-  }
-
-  /* Wait for threads to exit */
-  while (1) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    mutex_enter(&count_mutex);
-    if (count == 0) {
-      mutex_exit(&count_mutex);
-      break;
-    }
-    if (redo_mgr.is_error()) {
-      xb::error() << "log copying failed.";
-      exit(EXIT_FAILURE);
-    }
-    mutex_exit(&count_mutex);
-  }
-
-  mutex_free(&count_mutex);
-  ut::free(data_threads);
-  datafiles_iter_free(it);
-
-  if (data_copying_error) {
-    exit(EXIT_FAILURE);
-  }
+  xb_copy_data_files(redo_mgr, xb_dd_spaces);
 
   if (changed_page_tracking) {
     pagetracking::deinit(changed_page_tracking);
   }
-
-  Backup_context backup_ctxt;
-  backup_ctxt.redo_mgr = &redo_mgr;
 
   TablespaceKeyDumper ts_key_dumper(
       ds_data, opt_transition_key,
