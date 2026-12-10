@@ -826,7 +826,6 @@ enum options_xtrabackup {
   OPT_SNAPSHOT_CONTROL_FD,
   OPT_SNAPSHOT_COMMAND,
   OPT_SNAPSHOT_TIMEOUT,
-  OPT_SNAPSHOT_WAIT_COMMAND,
   OPT_BACKUP_LOCK_TIMEOUT,
   OPT_BACKUP_LOCK_RETRY,
   OPT_DUMP_INNODB_BUFFER,
@@ -1262,13 +1261,6 @@ struct my_option xb_client_options[] = {
      "blocked on the server during the wait.",
      (uchar *)&opt_snapshot_timeout, (uchar *)&opt_snapshot_timeout, 0,
      GET_UINT, REQUIRED_ARG, SNAPSHOT_TIMEOUT_DEFAULT, 1, 31536000, 0, 1, 0},
-
-    {"snapshot-wait-command", OPT_SNAPSHOT_WAIT_COMMAND,
-     "With --snapshot-command: absolute path of a "
-     "program that returns when the storage provider reports the snapshot "
-     "complete.",
-     (uchar *)&opt_snapshot_wait_command, (uchar *)&opt_snapshot_wait_command,
-     0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
 
     {"lock-ddl-per-table", OPT_LOCK_DDL_PER_TABLE,
      "Lock DDL for each table "
@@ -5124,8 +5116,8 @@ void xtrabackup_backup_func(void) {
   xtrabackup_destroy_datasinks();
 
   /* The last byte of the stash has been written. */
-  if (xb_snapshot_backup() && !xb_snapshot_backup_done()) {
-    exit(EXIT_FAILURE);
+  if (xb_snapshot_backup()) {
+    xb_snapshot_backup_done();
   }
 
   if (wait_throttle) {
@@ -8079,8 +8071,7 @@ against the options that a snapshot backup cannot be combined with.
 @return false, after printing an error, if the combination is refused */
 static bool xb_snapshot_validate_options() {
   static const char *const other_options[] = {
-      "snapshot-control-fd", "snapshot-command", "snapshot-timeout",
-      "snapshot-wait-command"};
+      "snapshot-control-fd", "snapshot-command", "snapshot-timeout"};
 
   if (!opt_snapshot) {
     for (const char *option : other_options) {
@@ -8110,25 +8101,12 @@ static bool xb_snapshot_validate_options() {
     return false;
   }
 
-  const struct {
-    const char *name;
-    const char *value;
-  } commands[] = {{"snapshot-command", opt_snapshot_command},
-                  {"snapshot-wait-command", opt_snapshot_wait_command}};
-
   if (have_fd) {
     if (opt_snapshot_control_fd < 0) {
       xb::error() << "--snapshot-control-fd must be a file descriptor "
                      "number, got "
                   << opt_snapshot_control_fd << ".";
       return false;
-    }
-    for (const auto &command : commands) {
-      if (command.value != nullptr) {
-        xb::error() << "--" << command.name
-                    << " cannot be used with --snapshot-control-fd.";
-        return false;
-      }
     }
     std::string fd_error;
     if (!snapshot_control_fd_check(opt_snapshot_control_fd, &fd_error)) {
@@ -8181,11 +8159,9 @@ static bool xb_snapshot_validate_options() {
     return false;
   }
 
-  for (const auto &command : commands) {
-    if (command.value != nullptr &&
-        !xb_snapshot_check_command(command.name, command.value)) {
-      return false;
-    }
+  if (have_command &&
+      !xb_snapshot_check_command("snapshot-command", opt_snapshot_command)) {
+    return false;
   }
 
   if (!xb_snapshot_check_command_sources(orig_argc, orig_argv,

@@ -170,13 +170,8 @@ bool Snapshot_handoff::handoff(const Handoff_info &info) {
   return true;
 }
 
-bool Snapshot_handoff::done(Finish_info info) {
+void Snapshot_handoff::done(Finish_info info) {
   ut_a(m_state == Snapshot_state::FINISHING);
-
-  if (!m_transport->wait_complete(m_result)) {
-    fail(m_transport->last_reason(), m_transport->last_message());
-    return false;
-  }
 
   info.backup_id = m_info.backup_id;
   info.snapshot_id = m_result.snapshot_id;
@@ -184,7 +179,6 @@ bool Snapshot_handoff::done(Finish_info info) {
 
   m_state = Snapshot_state::DONE;
   m_transport->finish(true, info);
-  return true;
 }
 
 void Snapshot_handoff::fail(Snapshot_fail_reason reason,
@@ -544,12 +538,12 @@ class Snapshot_transport_command : public Snapshot_transport {
   const char *name() const override { return "command"; }
 
   bool handoff(const Handoff_info &info, Snapshot_result *out) override {
-    m_env = {
+    const std::vector<std::string> env = {
         "PXB_BACKUP_ID=" + info.backup_id, "PXB_DATADIR=" + info.datadir,
         std::string("PXB_SNAPSHOT_MODE=") + xb_snapshot_mode_name(info.mode)};
 
     std::string output;
-    Snapshot_command command(opt_snapshot_command, m_env);
+    Snapshot_command command(opt_snapshot_command, env);
     if (!command.run(info.timeout, info.redo_failed, &output)) {
       return fail(command.reason(), "--snapshot-command " + command.message());
     }
@@ -583,24 +577,6 @@ class Snapshot_transport_command : public Snapshot_transport {
     }
 
     out->snapshot_id = lines.back();
-    m_env.push_back("PXB_SNAPSHOT_ID=" + out->snapshot_id);
-    return true;
-  }
-
-  bool wait_complete(const Snapshot_result &) override {
-    if (opt_snapshot_wait_command == nullptr) {
-      return true;
-    }
-
-    xb::info() << "Waiting for the snapshot to complete: running "
-               << opt_snapshot_wait_command;
-
-    std::string output;
-    Snapshot_command command(opt_snapshot_wait_command, m_env);
-    if (!command.run(0, nullptr, &output)) {
-      return fail(command.reason(),
-                  "--snapshot-wait-command " + command.message());
-    }
     return true;
   }
 
@@ -609,10 +585,6 @@ class Snapshot_transport_command : public Snapshot_transport {
     snapshot left behind by a failed backup carries the PXB_BACKUP_ID its
     command was given, and is the user's to delete. */
   }
-
- private:
-  /** Environment additions for the commands. */
-  std::vector<std::string> m_env;
 };
 
 /** Longest line on the control fd, in bytes, newline included. */

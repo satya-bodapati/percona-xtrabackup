@@ -68,7 +68,8 @@ without a shell. The program gets this in its environment:
 | `PXB_SNAPSHOT_MODE` | `keep` |
 
 The program takes the snapshot and exits with status 0 once the point in
-time of the snapshot is fixed. On its standard output it prints:
+time of the snapshot is fixed, not when the snapshot has finished uploading:
+DDL is blocked on the server until the program returns. On its standard output it prints:
 
 * any number of lines of the form `key=value`, which are stored with the
   backup, for example `provider=ebs` or `region=eu-west-1`;
@@ -94,13 +95,22 @@ Reference programs for ZFS, LVM and Amazon EBS are in the
 `storage/innobase/xtrabackup/contrib/snapshot` directory of the source
 tree.
 
-### Waiting for the snapshot to complete
+### When the backup is finished
 
-Some providers return a snapshot ID at once and upload the data in the
-background. With `--snapshot-wait-command`, *xtrabackup* runs a second
-program after it has written the stash, and returns only when that program
-does. The server is not locked during this wait and no timeout applies. The
-program gets `PXB_SNAPSHOT_ID` in addition to the variables above.
+*xtrabackup* exits with status 0 when the stash is completely written and
+matches the snapshot that was reported to it. It does not wait for the
+storage provider to finish the snapshot, and it does not check later that
+the snapshot still exists. Some providers return a snapshot ID at once and
+upload the data in the background; until that is done the snapshot cannot
+be restored. Waiting for it, and keeping the snapshot, is up to whoever took
+it: your program or a script around *xtrabackup*, or on Kubernetes the
+operator. If the snapshot is not available at restore time, there is no
+data directory to prepare, and the restore fails at that step.
+
+Answer only when the point in time of the snapshot is fixed. On Amazon EBS
+that is when the create call returns. On Google Persistent Disk it is when
+the snapshot status reaches `UPLOADING`. A snapshot that is cut after
+*xtrabackup* was told it was done is refused by `--prepare`.
 
 ## Taking a snapshot backup from a parent process
 

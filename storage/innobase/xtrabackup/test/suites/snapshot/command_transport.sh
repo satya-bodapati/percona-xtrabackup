@@ -163,7 +163,7 @@ snapshot_assert_incomplete $topdir/term.xbstream
 run_cmd timeout 20 $MYSQL $MYSQL_ARGS \
     -e "ALTER TABLE t1 ADD COLUMN after_term INT" test
 
-vlog "A command that succeeds, with metadata and a wait command"
+vlog "A command that succeeds, with metadata"
 make_command good <<EOF
 [ "\$PXB_SNAPSHOT_MODE" = "keep" ] || exit 5
 [ -d "\$PXB_DATADIR" ] || exit 6
@@ -171,23 +171,18 @@ echo "provider=test"
 echo "region=eu-west-1"
 echo "snap-\$PXB_BACKUP_ID"
 EOF
-make_command wait_ok <<EOF
-echo "\$PXB_SNAPSHOT_ID" > $topdir/waited_for
-EOF
 xtrabackup --backup --snapshot $SNAPSHOT_STREAM \
-           --snapshot-command=$topdir/good \
-           --snapshot-wait-command=$topdir/wait_ok > $topdir/good.xbstream
+           --snapshot-command=$topdir/good > $topdir/good.xbstream
 snapshot_extract_stash $topdir/good.xbstream $topdir/stash_good
 [ -f $topdir/stash_good/xtrabackup_info ] ||
     die "The successful backup has no xtrabackup_info"
-grep -q "^snap-[0-9a-f-]*$" $topdir/waited_for ||
-    die "The wait command did not get PXB_SNAPSHOT_ID"
-
 vlog "The stash metadata describes the snapshot"
 info=$topdir/stash_good/xtrabackup_snapshot_info
 cat $info
-snap_id=`cat $topdir/waited_for`
+snap_id=`get_field $info snapshot_id`
 uuid=${snap_id#snap-}
+[[ "$snap_id" == snap-[0-9a-f]* ]] ||
+    die "Unexpected snapshot ID '$snap_id' in the stash"
 for line in "version = 1" "mode = keep" "backup_uuid = $uuid" \
             "snapshot_id = $snap_id" "transport = command" \
             "datadir = $MYSQLD_DATADIR" "meta.provider = test" \
@@ -217,7 +212,7 @@ grep -qx 'innodb_doublewrite_dir="\."' $topdir/stash_good/backup-my.cnf ||
     die "backup-my.cnf lacks innodb_doublewrite_dir"
 
 vlog "No command path is stored in the stash"
-if grep -r -l -a -e "$topdir/good" -e "$topdir/wait_ok" $topdir/stash_good ; then
+if grep -r -l -a -e "$topdir/good" $topdir/stash_good ; then
     die "A command path was written into the stash"
 fi
 grep -q "snapshot-command=\.\.\." $topdir/stash_good/xtrabackup_info ||
@@ -227,15 +222,9 @@ vlog "An ordinary backup has none of this"
 xtrabackup --backup --target-dir=$topdir/ordinary
 [ ! -f $topdir/ordinary/xtrabackup_snapshot_info ] ||
     die "An ordinary backup wrote xtrabackup_snapshot_info"
-grep -q "^snapshot_" $topdir/ordinary/xtrabackup_info &&
+if grep -q "^snapshot_" $topdir/ordinary/xtrabackup_info ; then
     die "xtrabackup_info of an ordinary backup mentions a snapshot"
-grep -q "doublewrite" $topdir/ordinary/backup-my.cnf &&
+fi
+if grep -q "doublewrite" $topdir/ordinary/backup-my.cnf ; then
     die "backup-my.cnf of an ordinary backup has innodb_doublewrite_dir"
-
-vlog "A wait command that fails"
-make_command wait_fail <<EOF
-exit 2
-EOF
-run_cmd_expect_failure $XB_BIN $XB_ARGS --backup --snapshot \
-    $SNAPSHOT_STREAM --snapshot-command=$topdir/good \
-    --snapshot-wait-command=$topdir/wait_fail > /dev/null
+fi

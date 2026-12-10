@@ -810,12 +810,6 @@ Maximum time that *xtrabackup* waits for the snapshot. DDL is blocked on the
 server during the wait. The default is 300.
 
 
-### --snapshot-wait-command(=PATH)
-With `--snapshot-command`: absolute path of a program that returns when the
-storage provider reports the snapshot complete. It runs after *xtrabackup*
-has written its files, while the server is not locked.
-
-
 ### --socket()
 This option accepts a string argument that specifies the socket to use when
 connecting to the local database server with a UNIX domain socket. It is

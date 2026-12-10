@@ -2132,13 +2132,11 @@ static char *make_argv(char *buf, size_t len, int argc, char **argv) {
     stored in the backup: a backup directory must not be able to name a
     program to run. */
     static const char *const snapshot_options[] = {
-        "--snapshot-command",      "--snapshot_command",
-        "--snapshot-wait-command", "--snapshot_wait_command",
-        "--snapshot-control-fd",   "--snapshot_control_fd"};
+        "--snapshot-command", "--snapshot_command", "--snapshot-control-fd",
+        "--snapshot_control_fd"};
     static const char *const snapshot_masked[] = {
-        "--snapshot-command=...",      "--snapshot_command=...",
-        "--snapshot-wait-command=...", "--snapshot_wait_command=...",
-        "--snapshot-control-fd=...",   "--snapshot_control_fd=..."};
+        "--snapshot-command=...", "--snapshot_command=...",
+        "--snapshot-control-fd=...", "--snapshot_control_fd=..."};
     for (size_t i = 0; i < array_elements(snapshot_options); i++) {
       if (strncmp(*argv, snapshot_options[i], strlen(snapshot_options[i])) ==
           0) {

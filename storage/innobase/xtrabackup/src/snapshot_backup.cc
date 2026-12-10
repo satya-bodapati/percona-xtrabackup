@@ -48,7 +48,6 @@ snapshot_mode_t opt_snapshot_mode = SNAPSHOT_MODE_NONE;
 int opt_snapshot_control_fd = -1;
 char *opt_snapshot_command = nullptr;
 uint opt_snapshot_timeout = SNAPSHOT_TIMEOUT_DEFAULT;
-char *opt_snapshot_wait_command = nullptr;
 
 bool xb_snapshot_parse_mode(const char *argument, snapshot_mode_t *mode) {
   if (argument == nullptr) {
@@ -102,8 +101,7 @@ bool xb_snapshot_check_command(const char *option, const char *path) {
 
 /** The command options, as they are spelled in a config file or on the
 command line once dashes and underscores are made equal. */
-static const char *const snapshot_command_options[] = {"snapshot-command",
-                                                       "snapshot-wait-command"};
+static const char *const snapshot_command_options[] = {"snapshot-command"};
 
 /** Match an argument of the form --name[=value] against a command option.
 Underscores and dashes in the name are equivalent, as for every option.
@@ -566,7 +564,7 @@ std::string xb_snapshot_backup_id() {
   return snapshot_handoff->result().snapshot_id;
 }
 
-bool xb_snapshot_backup_done() {
+void xb_snapshot_backup_done() {
   ut_a(snapshot_handoff != nullptr);
 
   Finish_info info;
@@ -575,5 +573,5 @@ bool xb_snapshot_backup_done() {
   info.binlog_pos = log_status.position;
   info.gtid_executed = log_status.gtid_executed;
 
-  return snapshot_handoff->done(info);
+  snapshot_handoff->done(info);
 }

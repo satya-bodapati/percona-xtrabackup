@@ -50,8 +50,6 @@ extern int opt_snapshot_control_fd;
 extern char *opt_snapshot_command;
 /** --snapshot-timeout: seconds to wait in the hand-off. */
 extern uint opt_snapshot_timeout;
-/** --snapshot-wait-command: returns when the snapshot is complete. */
-extern char *opt_snapshot_wait_command;
 
 /** Directory of the doublewrite files of the server, relative to the
 datadir; "." for the datadir itself. Set by the preflight checks and
@@ -77,7 +75,7 @@ constexpr uint SNAPSHOT_TIMEOUT_DEFAULT = 300;
 /** @return the name of a snapshot mode as used on the command line */
 const char *xb_snapshot_mode_name(snapshot_mode_t mode);
 
-/** Check a command given to --snapshot-command or --snapshot-wait-command: the
+/** Check the command given to --snapshot-command: the
 path must be absolute and name an existing regular file that the current
 user can execute.
 @param[in]  option  option name without dashes, for the message
@@ -122,10 +120,10 @@ immediately before xtrabackup_info is written.
 hand-off has succeeded */
 std::string xb_snapshot_backup_id();
 
-/** Report a complete snapshot backup to the snapshot taker. Call after the
-last file of the stash has been written. In keep mode this first waits for
-the snapshot to be reported complete, if a wait command was given.
-@return false if the snapshot did not complete; the caller must exit */
-[[nodiscard]] bool xb_snapshot_backup_done();
+/** Tell the snapshot taker that the stash is complete. Call after the last
+file of the stash has been written. What happens to the snapshot after
+that, whether it finishes uploading and stays available, is the business of
+the storage and of whoever took it. */
+void xb_snapshot_backup_done();
 
 #endif /* XTRABACKUP_SNAPSHOT_BACKUP_H */

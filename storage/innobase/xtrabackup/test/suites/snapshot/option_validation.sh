@@ -51,12 +51,6 @@ refused "snapshot-control-fd requires --snapshot\." --snapshot-control-fd=3
 refused "snapshot-command requires --snapshot\." \
         --snapshot-command=$snap_cmd
 refused "snapshot-timeout requires --snapshot\." --snapshot-timeout=10
-refused "snapshot-wait-command requires --snapshot\." \
-        --snapshot-wait-command=$snap_cmd
-
-vlog "Command options cannot be combined with the control fd"
-refused "snapshot-wait-command cannot be used with --snapshot-control-fd" \
-        --snapshot --snapshot-control-fd=3 --snapshot-wait-command=$snap_cmd
 
 vlog "Options a snapshot backup cannot be combined with"
 refused "incremental-basedir cannot be used with --snapshot\." \
@@ -99,8 +93,6 @@ cp $snap_cmd $topdir/not_executable
 chmod 644 $topdir/not_executable
 refused "is not executable by the current user" \
         --snapshot --snapshot-command=$topdir/not_executable
-refused "snapshot-wait-command must be an absolute path" \
-        $KEEP --snapshot-wait-command=wait_cmd
 
 vlog "Command from a group writable config file"
 cnf=$topdir/snapshot.cnf

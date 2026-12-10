@@ -8,7 +8,6 @@
 #
 #   PXB_EBS_VOLUME_ID=vol-0abc123 xtrabackup --backup --snapshot \
 #       --snapshot-command=/usr/local/bin/pxb-snap-ebs \
-#       --snapshot-wait-command=/usr/local/bin/pxb-snap-ebs-wait \
 #       --stream=xbstream --target-dir=/tmp/pxb | xbcloud put ... b1
 #
 # Environment set by xtrabackup:
@@ -25,8 +24,10 @@
 # create-snapshot returns as soon as the snapshot is started. That fixes
 # its point in time, which is all xtrabackup waits for; DDL is blocked on
 # the server meanwhile. The upload to S3 goes on in the background and can
-# take hours for a first snapshot: use pxb-snap-ebs-wait as
-# --snapshot-wait-command if xtrabackup should return only when it is done.
+# take hours for a first snapshot. xtrabackup does not wait for it: the
+# snapshot can be restored only once it is complete, so wait for that in
+# the script that calls xtrabackup:
+#   aws ec2 wait snapshot-completed --snapshot-ids <snapshot id>
 #
 # The data directory must be on this one volume. The files xtrabackup
 # writes must not be on it: stream them to object storage.
