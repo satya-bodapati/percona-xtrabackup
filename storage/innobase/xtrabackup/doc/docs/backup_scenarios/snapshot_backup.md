@@ -47,6 +47,35 @@ Snapshot backups cannot be combined with incremental backups, partial
 backups (`--tables`, `--databases` and the related options), `--no-lock`,
 `--rsync`, or a transition key.
 
+## Where the stash goes
+
+There are two ways to store the stash. The snapshot is taken the same way
+with both.
+
+1. Upload it to object storage directly. *xtrabackup* streams the stash and
+   *xbcloud* uploads it; nothing is written to a local disk. Use this for
+   real backups.
+
+    ```
+    $ xtrabackup --backup --snapshot --snapshot-command=... \
+        --stream=xbstream --target-dir=/tmp/pxb | xbcloud put ... backup1
+    ```
+
+2. Write it to a directory on a separate volume. This needs no object
+   storage, which makes it the simple choice for local testing.
+
+    ```
+    $ xtrabackup --backup --snapshot --snapshot-command=... \
+        --target-dir=/backups/backup1
+    ```
+
+    The directory must not be on the volume that is snapshotted; see
+    Requirements. A stash that stays on the same machine or the same disk
+    as the data is lost together with it, so for a real backup upload the
+    directory to object storage afterwards, or use the first way.
+
+The examples below use the first way.
+
 ## Taking a snapshot backup with a command
 
 On a server you manage yourself, give *xtrabackup* a program that takes the
@@ -182,6 +211,12 @@ was taken, the snapshot stays, and is yours to delete; it carries the
     ```
     $ mkdir /var/lib/mysql-restore/.pxb_stash
     $ xbcloud get ... backup1 | xbstream -x -C /var/lib/mysql-restore/.pxb_stash
+    ```
+
+    If the stash is a local directory, copy it:
+
+    ```
+    $ cp -a /backups/backup1/. /var/lib/mysql-restore/.pxb_stash/
     ```
 
     If the stash was taken with `--encrypt` or `--compress`, unpack it
