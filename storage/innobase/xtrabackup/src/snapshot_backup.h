@@ -126,4 +126,8 @@ that, whether it finishes uploading and stays available, is the business of
 the storage and of whoever took it. */
 void xb_snapshot_backup_done();
 
+/** Log which snapshot holds the data files of this backup. Call after
+xb_snapshot_backup_done(), as the last message about the backup. */
+void xb_snapshot_backup_summary();
+
 #endif /* XTRABACKUP_SNAPSHOT_BACKUP_H */

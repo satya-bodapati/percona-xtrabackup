@@ -55,6 +55,13 @@ snapshot_extract_stash $topdir/stash.xbstream $topdir/stash
 grep -q "Snapshot hand-off: snapshot 'sim-[0-9a-f-]*' accepted" $OUTFILE ||
     die "The snapshot ID printed by the command was not accepted"
 
+# The log says at the start what kind of backup this is, and at the end
+# where the data files are
+grep -q "Snapshot backup: the data files are not copied" $OUTFILE ||
+    die "The log does not announce a snapshot backup"
+grep -q "Snapshot backup: the data files are in snapshot 'sim-[0-9a-f-]*'" \
+     $OUTFILE || die "The log does not name the snapshot at the end"
+
 sleep 2
 snapshot_stop_load
 

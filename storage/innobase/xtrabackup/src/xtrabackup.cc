@@ -5133,6 +5133,10 @@ void xtrabackup_backup_func(void) {
              << redo_mgr.get_start_checkpoint_lsn() << ") to ("
              << redo_mgr.get_scanned_lsn() << ") was copied.";
 
+  if (xb_snapshot_backup()) {
+    xb_snapshot_backup_summary();
+  }
+
   xb_filters_free();
 
   xb_data_files_close();
@@ -8169,6 +8173,12 @@ static bool xb_snapshot_validate_options() {
     return false;
   }
 
+  xb::info() << "Snapshot backup: the data files are not copied. "
+             << (have_command ? "The program of --snapshot-command"
+                              : "The parent process (--snapshot-control-fd)")
+             << " takes a storage snapshot of the data volume; xtrabackup "
+                "writes only the redo log and the other files that are "
+                "combined with it at restore.";
   return true;
 }
 

@@ -575,3 +575,20 @@ void xb_snapshot_backup_done() {
 
   snapshot_handoff->done(info);
 }
+
+void xb_snapshot_backup_summary() {
+  ut_a(snapshot_handoff != nullptr);
+
+  char accepted[32];
+  const time_t done_time = snapshot_handoff->done_time();
+  struct tm tm_utc;
+  gmtime_r(&done_time, &tm_utc);
+  strftime(accepted, sizeof(accepted), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+
+  /* xtrabackup has only the word of the snapshot taker for it. */
+  xb::info() << "Snapshot backup: the data files are in snapshot '"
+             << snapshot_handoff->result().snapshot_id << "', reported at "
+             << accepted << " (transport " << snapshot_handoff->transport_name()
+             << "). They are not in the files xtrabackup wrote. A restore "
+                "needs both.";
+}
