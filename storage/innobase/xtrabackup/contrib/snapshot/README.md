@@ -21,3 +21,25 @@ EBS; wait for that in the script that calls xtrabackup, for example with
 
 The contract between xtrabackup and such a program is described in the
 documentation, under Backup Scenarios, Snapshot Backup.
+
+# Reference code for a parent process
+
+`go/` holds Go code for `xtrabackup --backup --snapshot
+--snapshot-control-fd=3`, the way the sidecar of a Kubernetes operator uses
+it. It needs only the Go standard library.
+
+| Path | What it is |
+| --- | --- |
+| `go/snapshotctl` | The parent's end of the control channel, with unit tests. Meant to be copied |
+| `go/cmd/pxb-snapshot-demo` | A program that takes a snapshot backup with it: starts xtrabackup, runs a program of yours for the snapshot, answers, prints the final status |
+| `go/operator_integration_sketch.go.txt` | Where the package fits in a sidecar and a controller. Not compiled against any operator |
+
+```
+$ cd go
+$ go test ./...
+$ go build -o /tmp/pxb-snapshot-demo ./cmd/pxb-snapshot-demo
+```
+
+`pxb-snapshot-demo` is tested against xtrabackup by
+`suites/snapshot/go_control.sh`, which runs when `PXB_SNAPSHOT_DEMO` names
+the built program.

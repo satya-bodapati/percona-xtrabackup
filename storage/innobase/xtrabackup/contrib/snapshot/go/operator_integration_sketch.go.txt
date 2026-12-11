@@ -1,0 +1,359 @@
+// INTEGRATION SKETCH - not compiled against any operator repository.
+//
+// It shows where snapshotctl fits in percona-server-mysql-operator:
+//   Part 1: the sidecar's create-backup handler
+//   Part 2: new sidecar handlers
+//   Part 3: the controller's reconcile for a snapshot backup
+//
+// Names of the operator's own types and functions (Handler, h.status,
+// xb.BackupConfig, the reconciler, failBackup, markReady, the status
+// fields) are assumptions. snapshotctl and cmd/pxb-snapshot-demo are the
+// tested parts.
+//
+// The rules the sketch follows:
+//   1. xtrabackup takes no part in the snapshot. It says when it is ready,
+//      waits for an ID, and ends when the stash is written.
+//   2. The controller answers as soon as the point in time of the snapshot
+//      is fixed (status.creationTime), not at readyToUse: DDL is blocked on
+//      the server until xtrabackup has its answer.
+//   3. A backup is usable only if xtrabackup reported done AND the upload
+//      of the stash succeeded AND the snapshot is readyToUse.
+//   4. The final status of a backup outlives the xtrabackup process, so
+//      that a controller that polls late still finds it.
+//   5. Once the sidecar was answered, the controller never creates the
+//      VolumeSnapshot again: a new one would be from a later point in time
+//      and would not match the stash.
+
+// =====================================================================
+// Part 1: create.go, inside createBackupHandler
+// =====================================================================
+
+// (a) xtrabackupArgs(): for a snapshot backup add
+//         "--snapshot",
+//         "--snapshot-control-fd=3",
+//         "--snapshot-timeout=300",
+//     A snapshot backup refuses the partial-backup options
+//     (--databases-exclude and the like), the incremental options,
+//     --lock-ddl other than ON, and a transition key.
+//     --target-dir is only scratch space when streaming; it must not be on
+//     the data volume.
+
+// (b) after `xtrabackup := exec.CommandContext(gCtx, "xtrabackup", xbArgs...)`:
+
+	var ctl *snapshotctl.Control
+	var ctlChild *os.File
+	if backupConf.Snapshot { // new field on xb.BackupConfig
+		ctl, ctlChild, err = snapshotctl.New()
+		if err != nil {
+			log.Error(err, "snapshot control channel failed")
+			http.Error(w, "backup failed", http.StatusInternalServerError)
+			return
+		}
+		xtrabackup.ExtraFiles = []*os.File{ctlChild} // fd 3 in xtrabackup
+		h.status.setSnapshotControl(backupName, ctl)
+	}
+
+// (c) in the existing goroutine that starts xtrabackup, right after Start():
+
+		if err := xtrabackup.Start(); err != nil {
+			log.Error(err, "failed to start xtrabackup command")
+			return err
+		}
+		if ctlChild != nil {
+			ctlChild.Close() //nolint:errcheck // xtrabackup has its own copy
+		}
+
+// (d) one more goroutine in the same errgroup. If xtrabackup reports a
+//     failure, Run returns an error and the group context is cancelled. If
+//     the HTTP request is cancelled, Run closes the channel and a waiting
+//     xtrabackup fails with peer_lost.
+
+	if ctl != nil {
+		g.Go(func() error { return ctl.Run(gCtx) })
+	}
+
+// (e) where the handler has the result of the whole group, that is after
+//     xtrabackup AND xbcloud have exited:
+
+	err = g.Wait()
+	if ctl != nil {
+		// Complete is true only if xtrabackup reported done and nothing in
+		// the group failed, the upload included. The final status replaces
+		// the control object and is kept: see rule 4.
+		h.status.setSnapshotResult(backupName, ctl.Finish(err))
+	}
+
+// h.status keeps, per backup name, either the running *snapshotctl.Control
+// or the final snapshotctl.Status. The final status is dropped when the
+// controller deletes the backup (the existing DELETE /backup/<name>), not
+// when the process ends. If the sidecar restarts, both are lost: the
+// controller then gets 404 and applies its deadline (part 3).
+
+// =====================================================================
+// Part 2: new handlers, registered next to the existing /backup/ routes
+// =====================================================================
+
+// GET /backup/<name>/snapshot  ->  snapshotctl.Status as JSON
+// 404 if the sidecar knows nothing about this backup.
+func (h *Handler) snapshotStatusHandler(w http.ResponseWriter, req *http.Request) {
+	backupName := strings.Split(req.URL.Path, "/")[2]
+
+	var st snapshotctl.Status
+	if ctl := h.status.snapshotControl(backupName); ctl != nil {
+		st = ctl.Status()
+	} else if result, ok := h.status.snapshotResult(backupName); ok {
+		st = result
+	} else {
+		http.Error(w, "unknown snapshot backup", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(st) //nolint:errcheck
+}
+
+// POST /backup/<name>/snapshot-done
+// body: {"snapshot":"<VolumeSnapshot name>","metadata":{"key":"value"}}
+// 409 if xtrabackup is not waiting or already has an answer.
+func (h *Handler) snapshotDoneHandler(w http.ResponseWriter, req *http.Request) {
+	backupName := strings.Split(req.URL.Path, "/")[2]
+	ctl := h.status.snapshotControl(backupName)
+	if ctl == nil {
+		http.Error(w, "no snapshot backup is running", http.StatusConflict)
+		return
+	}
+	var body struct {
+		Snapshot string            `json:"snapshot"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if err := ctl.Done(body.Snapshot, body.Metadata); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// POST /backup/<name>/snapshot-abort
+func (h *Handler) snapshotAbortHandler(w http.ResponseWriter, req *http.Request) {
+	backupName := strings.Split(req.URL.Path, "/")[2]
+	ctl := h.status.snapshotControl(backupName)
+	if ctl == nil {
+		http.Error(w, "no snapshot backup is running", http.StatusConflict)
+		return
+	}
+	if err := ctl.Abort(); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// =====================================================================
+// Part 3: controller reconcile for a snapshot backup
+// =====================================================================
+//
+// States of the backup object:
+//
+//   Starting        the create request was sent to the sidecar
+//   SnapshotTaken   the sidecar was answered; cr.Status.SnapshotName is
+//                   set and is never created again           (rule 5)
+//   StashStored     the sidecar reported a complete backup; the binary
+//                   log position is saved in the status
+//   Ready           the VolumeSnapshot is readyToUse          (rule 3)
+//   Failed
+//
+// SnapshotTaken is written to the API server BEFORE the sidecar is
+// answered. If the controller dies in between, the sidecar is still in
+// "ready" on the next reconcile and is answered then.
+
+// getSnapshot reads the VolumeSnapshot. It returns nil, nil if there is
+// none.
+func getSnapshot(ctx context.Context, cl client.Client, namespace, name string) (
+	*volumesnapshotv1.VolumeSnapshot, error) {
+
+	vs := &volumesnapshotv1.VolumeSnapshot{}
+	err := cl.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, vs)
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "get volume snapshot")
+	}
+	return vs, nil
+}
+
+// createSnapshot creates the VolumeSnapshot of the data PVC. backupID is
+// the backup_id that xtrabackup reported, so that a snapshot left behind
+// can be matched with its backup.
+func createSnapshot(ctx context.Context, cl client.Client, name, pvc, backupID string,
+	cr *apiv1.PerconaServerMySQLBackup) (*volumesnapshotv1.VolumeSnapshot, error) {
+
+	vs := &volumesnapshotv1.VolumeSnapshot{}
+	vs.Name, vs.Namespace = name, cr.GetNamespace()
+	vs.Labels = map[string]string{
+		"percona.com/backup-name": cr.Name,
+		"percona.com/pxb-backup-id": backupID,
+	}
+	vs.Spec = volumesnapshotv1.VolumeSnapshotSpec{
+		VolumeSnapshotClassName: cr.Spec.VolumeSnapshotClass,
+		Source: volumesnapshotv1.VolumeSnapshotSource{
+			PersistentVolumeClaimName: &pvc,
+		},
+	}
+	if err := cl.Create(ctx, vs); err != nil {
+		return nil, errors.Wrap(err, "create volume snapshot")
+	}
+	return vs, nil
+}
+
+func snapshotError(vs *volumesnapshotv1.VolumeSnapshot) string {
+	if vs.Status != nil && vs.Status.Error != nil {
+		return ptr.Deref(vs.Status.Error.Message, "unknown error")
+	}
+	return ""
+}
+
+func (r *PerconaServerMySQLBackupReconciler) reconcileSnapshotBackup(ctx context.Context,
+	cr *apiv1.PerconaServerMySQLBackup, sidecar SidecarClient, pvcName string) (ctrl.Result, error) {
+
+	retry := ctrl.Result{RequeueAfter: time.Second}
+
+	// ---- Stage 3: the stash is stored; only the provider is left. ----
+	// The pod is not needed any more.
+	if cr.Status.State == apiv1.BackupStashStored {
+		vs, err := getSnapshot(ctx, r.Client, cr.Namespace, cr.Status.SnapshotName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if vs == nil {
+			// Rule 5: never create it again.
+			return r.failBackup(ctx, cr, "the volume snapshot is gone")
+		}
+		if msg := snapshotError(vs); msg != "" {
+			return r.failBackup(ctx, cr, "snapshot error: "+msg)
+		}
+		if vs.Status != nil && ptr.Deref(vs.Status.ReadyToUse, false) {
+			return r.markReady(ctx, cr)
+		}
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
+	st, err := sidecar.SnapshotStatus(ctx, cr.Name) // GET /backup/<name>/snapshot
+	if err != nil {
+		// 404 or no connection: not started yet, or the sidecar restarted
+		// and lost the backup. A deadline tells the two apart.
+		if time.Since(cr.Status.StartedAt.Time) > snapshotBackupDeadline {
+			return r.failBackup(ctx, cr, "the sidecar does not know the backup")
+		}
+		return retry, nil
+	}
+
+	// xtrabackup or the upload failed, at any stage. failBackup deletes
+	// the VolumeSnapshot named in the status, if any, and the stash.
+	if st.State == snapshotctl.StateFailed {
+		return r.failBackup(ctx, cr, st.Reason+": "+st.Message)
+	}
+
+	// ---- Stage 2: the sidecar was answered. ----
+	if cr.Status.State == apiv1.BackupSnapshotTaken {
+		vs, err := getSnapshot(ctx, r.Client, cr.Namespace, cr.Status.SnapshotName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if vs == nil {
+			return r.failBackup(ctx, cr, "the volume snapshot is gone")
+		}
+		if msg := snapshotError(vs); msg != "" {
+			return r.failBackup(ctx, cr, "snapshot error: "+msg)
+		}
+
+		switch {
+		case st.State == snapshotctl.StateReady:
+			// The controller died between writing SnapshotTaken and
+			// answering, or the answer was lost. A second answer is
+			// refused by the sidecar with 409, which is harmless.
+			_ = sidecar.SnapshotDone(ctx, cr.Name, vs.Name, snapshotMetadata(vs))
+			return retry, nil
+
+		case st.State == snapshotctl.StateDone && st.Complete:
+			// Rule 3: Complete means that xtrabackup AND the upload
+			// succeeded. "done" alone is not enough.
+			if st.SnapshotID != cr.Status.SnapshotName {
+				return r.failBackup(ctx, cr, "the stash names another snapshot")
+			}
+			cr.Status.State = apiv1.BackupStashStored
+			cr.Status.BinlogFile, cr.Status.BinlogPos = st.BinlogFile, st.BinlogPos
+			cr.Status.GTIDExecuted = st.GTIDExecuted
+			cr.Status.LSNEnd = st.LSNEnd
+			return retry, r.Status().Update(ctx, cr)
+		}
+		return retry, nil // finishing, or done with the upload still running
+	}
+
+	// ---- Stage 1: before the answer. ----
+	if st.State != snapshotctl.StateReady {
+		return retry, nil // xtrabackup is not ready yet
+	}
+
+	// xtrabackup holds the backup lock and waits st.Timeout seconds.
+	name := snapshotName(cr)
+	vs, err := getSnapshot(ctx, r.Client, cr.Namespace, name)
+	if err == nil && vs == nil {
+		vs, err = createSnapshot(ctx, r.Client, name, pvcName, st.BackupID, cr)
+	}
+	if err != nil {
+		_ = sidecar.SnapshotAbort(ctx, cr.Name)
+		return r.failBackup(ctx, cr, err.Error())
+	}
+	if msg := snapshotError(vs); msg != "" {
+		_ = sidecar.SnapshotAbort(ctx, cr.Name)
+		return r.failBackup(ctx, cr, "snapshot error: "+msg)
+	}
+
+	// Rule 2: creationTime, not readyToUse.
+	if vs.Status == nil || vs.Status.CreationTime == nil {
+		return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
+	}
+
+	// Record the snapshot first, then answer.
+	cr.Status.State = apiv1.BackupSnapshotTaken
+	cr.Status.SnapshotName = vs.Name
+	if err := r.Status().Update(ctx, cr); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := sidecar.SnapshotDone(ctx, cr.Name, vs.Name, snapshotMetadata(vs)); err != nil {
+		return retry, nil // answered again in stage 2
+	}
+	return retry, nil
+}
+
+// snapshotMetadata is stored by xtrabackup in xtrabackup_snapshot_info as
+// meta.<key>. Keys: a-z 0-9 _ up to 64 characters; values: printable ASCII
+// up to 255 characters; at most 32 pairs.
+func snapshotMetadata(vs *volumesnapshotv1.VolumeSnapshot) map[string]string {
+	return map[string]string{
+		"provider":       "csi",
+		"namespace":      vs.Namespace,
+		"snapshot_class": ptr.Deref(vs.Spec.VolumeSnapshotClassName, ""),
+	}
+}
+
+// =====================================================================
+// Restore, for reference (an init container on the new pod)
+// =====================================================================
+//
+//   1. PVC for the data directory with
+//        dataSource: {kind: VolumeSnapshot, name: <cr.Status.SnapshotName>}
+//      A new PVC, never the volume of a running server.
+//   2. mkdir <datadir>/.pxb_stash
+//      xbcloud get ... | xbstream -x -C <datadir>/.pxb_stash
+//   3. only for a backup taken with --encrypt or --compress:
+//      xtrabackup --decrypt=... --decompress --remove-original \
+//          --target-dir=<datadir>/.pxb_stash
+//   4. xtrabackup --prepare --target-dir=<datadir>
+//      plus the keyring options if the server uses encryption.
+//      If it is interrupted, run it again.
+//   5. start mysqld. There is no --copy-back.
