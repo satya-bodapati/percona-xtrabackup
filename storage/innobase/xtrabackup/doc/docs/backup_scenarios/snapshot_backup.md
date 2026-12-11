@@ -168,18 +168,20 @@ was taken, the snapshot stays, and is yours to delete; it carries the
 
 ## Restoring a snapshot backup
 
-1. Restore the snapshot to a new volume and mount it. This is done with the
+1. Restore the snapshot to a new volume and mount it at a path that no
+   server uses, for example `/var/lib/mysql-restore`. This is done with the
    tools of your storage; the snapshot ID is in `xtrabackup_snapshot_info`
-   and `xtrabackup_info`. Restore to a new volume or a new path, not over
-   the data directory of a running server: `--prepare` changes the
-   directory it is given, and must never be pointed at a data directory
-   that a server is using.
+   and `xtrabackup_info`. Do not restore over the data directory of a
+   running server, and do not mount the new volume there yet: `--prepare`
+   changes the directory it is given, and must never be pointed at a data
+   directory that a server is using.
 
-2. Put the stash in the directory `.pxb_stash` inside that data directory.
+2. Put the stash in the directory `.pxb_stash` inside the restored data
+   directory.
 
     ```
-    $ mkdir /var/lib/mysql/.pxb_stash
-    $ xbcloud get ... backup1 | xbstream -x -C /var/lib/mysql/.pxb_stash
+    $ mkdir /var/lib/mysql-restore/.pxb_stash
+    $ xbcloud get ... backup1 | xbstream -x -C /var/lib/mysql-restore/.pxb_stash
     ```
 
     If the stash was taken with `--encrypt` or `--compress`, unpack it
@@ -188,17 +190,34 @@ was taken, the snapshot stays, and is yours to delete; it carries the
 
     ```
     $ xtrabackup --decrypt=AES256 --encrypt-key=... --decompress \
-        --remove-original --target-dir=/var/lib/mysql/.pxb_stash
+        --remove-original --target-dir=/var/lib/mysql-restore/.pxb_stash
     ```
 
-3. Prepare the data directory.
+3. Prepare the restored data directory.
 
     ```
-    $ xtrabackup --prepare --target-dir=/var/lib/mysql
+    $ xtrabackup --prepare --target-dir=/var/lib/mysql-restore
     ```
 
-4. Start the server. There is no `--copy-back` step: the data is already in
+4. Put the prepared directory in place. If the server is to run at the
+   path of an old data directory, stop that server, move the old data
+   directory away or unmount its volume, and mount the restored volume at
+   that path. Remove the old data only when the restored server is up.
+
+    ```
+    $ systemctl stop mysql
+    $ umount /var/lib/mysql
+    $ umount /var/lib/mysql-restore
+    $ mount /dev/vg0/mysql_restored /var/lib/mysql
+    ```
+
+5. Start the server. There is no `--copy-back` step: the data is already in
    place.
+
+On Kubernetes the new volume is a new PersistentVolumeClaim created from
+the VolumeSnapshot, and steps 2 and 3 run in an init container of the new
+pod. The path inside the container can be the usual one: what matters is
+that the volume is a new one that no server uses.
 
 `--prepare` first checks that the data directory and the stash belong
 together, by comparing the redo log in the snapshot with the range of redo
