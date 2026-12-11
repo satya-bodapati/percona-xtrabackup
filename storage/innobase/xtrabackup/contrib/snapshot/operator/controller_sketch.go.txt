@@ -1,23 +1,49 @@
-// INTEGRATION SKETCH - not compiled against any operator repository.
+// CONTROLLER SKETCH for percona-server-mysql-operator - not compiled.
 //
-// It shows where snapshotctl fits in percona-server-mysql-operator:
-//   Part 1: the sidecar's create-backup handler
-//   Part 2: new sidecar handlers
-//   Part 3: the controller's reconcile for a snapshot backup
+// The sidecar part is real code: 0001-sidecar-snapshot-backups.patch in
+// this directory, against percona-server-mysql-operator at 88399f3. It
+// builds, and its unit tests pass. It adds:
 //
-// Names of the operator's own types and functions (Handler, h.status,
-// xb.BackupConfig, the reconciler, failBackup, markReady, the status
-// fields) are assumptions. snapshotctl and cmd/pxb-snapshot-demo are the
-// tested parts.
+//   "snapshot": true in the backup request (xb.BackupConfig.Snapshot,
+//   SNAPSHOT_BACKUP=true for run-backup.sh)
+//   GET  /backup/<name>/snapshot        status, also after the backup ended
+//   POST /backup/<name>/snapshot-done   the VolumeSnapshot is taken
+//   POST /backup/<name>/snapshot-abort  give up
+//   xb.SnapshotSidecarClient            the client for these three
+//
+// This file is the part that is still to be written: the reconcile of
+// PerconaServerMySQLBackup for a snapshot backup. It is modelled on
+// percona-server-mongodb-operator
+// pkg/controller/perconaservermongodbbackup/snapshot.go (d5f4510).
+//
+// How it fits the existing flow:
+//   - The backup Job still runs run-backup.sh, which posts the request to
+//     the sidecar of the source pod and blocks until the stash is
+//     uploaded. Nothing changes there except SNAPSHOT_BACKUP=true.
+//   - While the Job runs, the controller polls the sidecar of the same
+//     pod, takes the VolumeSnapshot when xtrabackup is ready, and answers.
+//   - When the Job has succeeded, the controller waits for readyToUse.
+//
+// What is assumed and does not exist yet: the spec fields that select a
+// snapshot backup and its VolumeSnapshotClass, the status fields used
+// below, the states BackupSnapshotTaken and BackupStashStored, failBackup
+// and markReady, and the dependency on
+// github.com/kubernetes-csi/external-snapshotter/client.
+//
+// The MongoDB operator differs in one point: it tells PBM to finish only
+// when every snapshot is readyToUse. Here the sidecar is answered at
+// status.creationTime, because DDL is blocked on the server until
+// xtrabackup has its answer, and readyToUse can take hours on providers
+// that upload the snapshot.
 //
 // The rules the sketch follows:
 //   1. xtrabackup takes no part in the snapshot. It says when it is ready,
-//      waits for an ID, and ends when the stash is written.
+//      waits for a name, and ends when the stash is written.
 //   2. The controller answers as soon as the point in time of the snapshot
-//      is fixed (status.creationTime), not at readyToUse: DDL is blocked on
-//      the server until xtrabackup has its answer.
+//      is fixed (status.creationTime), not at readyToUse.
 //   3. A backup is usable only if xtrabackup reported done AND the upload
-//      of the stash succeeded AND the snapshot is readyToUse.
+//      of the stash succeeded (Status.Complete) AND the snapshot is
+//      readyToUse.
 //   4. The final status of a backup outlives the xtrabackup process, so
 //      that a controller that polls late still finds it.
 //   5. Once the sidecar was answered, the controller never creates the
@@ -25,134 +51,7 @@
 //      and would not match the stash.
 
 // =====================================================================
-// Part 1: create.go, inside createBackupHandler
-// =====================================================================
-
-// (a) xtrabackupArgs(): for a snapshot backup add
-//         "--snapshot",
-//         "--snapshot-control-fd=3",
-//         "--snapshot-timeout=300",
-//     A snapshot backup refuses the partial-backup options
-//     (--databases-exclude and the like), the incremental options,
-//     --lock-ddl other than ON, and a transition key.
-//     --target-dir is only scratch space when streaming; it must not be on
-//     the data volume.
-
-// (b) after `xtrabackup := exec.CommandContext(gCtx, "xtrabackup", xbArgs...)`:
-
-	var ctl *snapshotctl.Control
-	var ctlChild *os.File
-	if backupConf.Snapshot { // new field on xb.BackupConfig
-		ctl, ctlChild, err = snapshotctl.New()
-		if err != nil {
-			log.Error(err, "snapshot control channel failed")
-			http.Error(w, "backup failed", http.StatusInternalServerError)
-			return
-		}
-		xtrabackup.ExtraFiles = []*os.File{ctlChild} // fd 3 in xtrabackup
-		h.status.setSnapshotControl(backupName, ctl)
-	}
-
-// (c) in the existing goroutine that starts xtrabackup, right after Start():
-
-		if err := xtrabackup.Start(); err != nil {
-			log.Error(err, "failed to start xtrabackup command")
-			return err
-		}
-		if ctlChild != nil {
-			ctlChild.Close() //nolint:errcheck // xtrabackup has its own copy
-		}
-
-// (d) one more goroutine in the same errgroup. If xtrabackup reports a
-//     failure, Run returns an error and the group context is cancelled. If
-//     the HTTP request is cancelled, Run closes the channel and a waiting
-//     xtrabackup fails with peer_lost.
-
-	if ctl != nil {
-		g.Go(func() error { return ctl.Run(gCtx) })
-	}
-
-// (e) where the handler has the result of the whole group, that is after
-//     xtrabackup AND xbcloud have exited:
-
-	err = g.Wait()
-	if ctl != nil {
-		// Complete is true only if xtrabackup reported done and nothing in
-		// the group failed, the upload included. The final status replaces
-		// the control object and is kept: see rule 4.
-		h.status.setSnapshotResult(backupName, ctl.Finish(err))
-	}
-
-// h.status keeps, per backup name, either the running *snapshotctl.Control
-// or the final snapshotctl.Status. The final status is dropped when the
-// controller deletes the backup (the existing DELETE /backup/<name>), not
-// when the process ends. If the sidecar restarts, both are lost: the
-// controller then gets 404 and applies its deadline (part 3).
-
-// =====================================================================
-// Part 2: new handlers, registered next to the existing /backup/ routes
-// =====================================================================
-
-// GET /backup/<name>/snapshot  ->  snapshotctl.Status as JSON
-// 404 if the sidecar knows nothing about this backup.
-func (h *Handler) snapshotStatusHandler(w http.ResponseWriter, req *http.Request) {
-	backupName := strings.Split(req.URL.Path, "/")[2]
-
-	var st snapshotctl.Status
-	if ctl := h.status.snapshotControl(backupName); ctl != nil {
-		st = ctl.Status()
-	} else if result, ok := h.status.snapshotResult(backupName); ok {
-		st = result
-	} else {
-		http.Error(w, "unknown snapshot backup", http.StatusNotFound)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(st) //nolint:errcheck
-}
-
-// POST /backup/<name>/snapshot-done
-// body: {"snapshot":"<VolumeSnapshot name>","metadata":{"key":"value"}}
-// 409 if xtrabackup is not waiting or already has an answer.
-func (h *Handler) snapshotDoneHandler(w http.ResponseWriter, req *http.Request) {
-	backupName := strings.Split(req.URL.Path, "/")[2]
-	ctl := h.status.snapshotControl(backupName)
-	if ctl == nil {
-		http.Error(w, "no snapshot backup is running", http.StatusConflict)
-		return
-	}
-	var body struct {
-		Snapshot string            `json:"snapshot"`
-		Metadata map[string]string `json:"metadata"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if err := ctl.Done(body.Snapshot, body.Metadata); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
-	w.WriteHeader(http.StatusAccepted)
-}
-
-// POST /backup/<name>/snapshot-abort
-func (h *Handler) snapshotAbortHandler(w http.ResponseWriter, req *http.Request) {
-	backupName := strings.Split(req.URL.Path, "/")[2]
-	ctl := h.status.snapshotControl(backupName)
-	if ctl == nil {
-		http.Error(w, "no snapshot backup is running", http.StatusConflict)
-		return
-	}
-	if err := ctl.Abort(); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
-		return
-	}
-	w.WriteHeader(http.StatusAccepted)
-}
-
-// =====================================================================
-// Part 3: controller reconcile for a snapshot backup
+// Controller reconcile for a snapshot backup
 // =====================================================================
 //
 // States of the backup object:
@@ -217,7 +116,7 @@ func snapshotError(vs *volumesnapshotv1.VolumeSnapshot) string {
 }
 
 func (r *PerconaServerMySQLBackupReconciler) reconcileSnapshotBackup(ctx context.Context,
-	cr *apiv1.PerconaServerMySQLBackup, sidecar SidecarClient, pvcName string) (ctrl.Result, error) {
+	cr *apiv1.PerconaServerMySQLBackup, sidecar xb.SnapshotSidecarClient, pvcName string) (ctrl.Result, error) {
 
 	retry := ctrl.Result{RequeueAfter: time.Second}
 
@@ -243,8 +142,9 @@ func (r *PerconaServerMySQLBackupReconciler) reconcileSnapshotBackup(ctx context
 
 	st, err := sidecar.SnapshotStatus(ctx, cr.Name) // GET /backup/<name>/snapshot
 	if err != nil {
-		// 404 or no connection: not started yet, or the sidecar restarted
-		// and lost the backup. A deadline tells the two apart.
+		// xb.ErrSnapshotBackupUnknown or no connection: the Job has not
+		// posted the request yet, or the sidecar restarted and lost the
+		// backup. A deadline tells the two apart.
 		if time.Since(cr.Status.StartedAt.Time) > snapshotBackupDeadline {
 			return r.failBackup(ctx, cr, "the sidecar does not know the backup")
 		}
@@ -275,7 +175,7 @@ func (r *PerconaServerMySQLBackupReconciler) reconcileSnapshotBackup(ctx context
 			// The controller died between writing SnapshotTaken and
 			// answering, or the answer was lost. A second answer is
 			// refused by the sidecar with 409, which is harmless.
-			_ = sidecar.SnapshotDone(ctx, cr.Name, vs.Name, snapshotMetadata(vs))
+			_ = sidecar.SnapshotDone(ctx, cr.Name, snapshotDoneRequest(vs))
 			return retry, nil
 
 		case st.State == snapshotctl.StateDone && st.Complete:
@@ -324,26 +224,34 @@ func (r *PerconaServerMySQLBackupReconciler) reconcileSnapshotBackup(ctx context
 	if err := r.Status().Update(ctx, cr); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := sidecar.SnapshotDone(ctx, cr.Name, vs.Name, snapshotMetadata(vs)); err != nil {
+	if err := sidecar.SnapshotDone(ctx, cr.Name, snapshotDoneRequest(vs)); err != nil {
 		return retry, nil // answered again in stage 2
 	}
 	return retry, nil
 }
 
-// snapshotMetadata is stored by xtrabackup in xtrabackup_snapshot_info as
+// The metadata is stored by xtrabackup in xtrabackup_snapshot_info as
 // meta.<key>. Keys: a-z 0-9 _ up to 64 characters; values: printable ASCII
 // up to 255 characters; at most 32 pairs.
-func snapshotMetadata(vs *volumesnapshotv1.VolumeSnapshot) map[string]string {
-	return map[string]string{
-		"provider":       "csi",
-		"namespace":      vs.Namespace,
-		"snapshot_class": ptr.Deref(vs.Spec.VolumeSnapshotClassName, ""),
+func snapshotDoneRequest(vs *volumesnapshotv1.VolumeSnapshot) xb.SnapshotDoneRequest {
+	return xb.SnapshotDoneRequest{
+		Snapshot: vs.Name,
+		Metadata: map[string]string{
+			"provider":       "csi",
+			"namespace":      vs.Namespace,
+			"snapshot_class": ptr.Deref(vs.Spec.VolumeSnapshotClassName, ""),
+		},
 	}
 }
 
 // =====================================================================
-// Restore, for reference (an init container on the new pod)
+// Restore, for reference
 // =====================================================================
+//
+// The MongoDB operator's restore (perconaservermongodbrestore/snapshots.go)
+// scales the StatefulSets down, creates the PVCs from the snapshots and
+// scales up. The same works here, with one more step on the new volume
+// before mysqld starts, in place of what run-restore.sh does today:
 //
 //   1. PVC for the data directory with
 //        dataSource: {kind: VolumeSnapshot, name: <cr.Status.SnapshotName>}
@@ -356,4 +264,4 @@ func snapshotMetadata(vs *volumesnapshotv1.VolumeSnapshot) map[string]string {
 //   4. xtrabackup --prepare --target-dir=<datadir>
 //      plus the keyring options if the server uses encryption.
 //      If it is interrupted, run it again.
-//   5. start mysqld. There is no --copy-back.
+//   5. start mysqld. There is no --copy-back and no --move-back.

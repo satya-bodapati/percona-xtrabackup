@@ -32,7 +32,13 @@ it. It needs only the Go standard library.
 | --- | --- |
 | `go/snapshotctl` | The parent's end of the control channel, with unit tests. Meant to be copied |
 | `go/cmd/pxb-snapshot-demo` | A program that takes a snapshot backup with it: starts xtrabackup, runs a program of yours for the snapshot, answers, prints the final status |
-| `go/operator_integration_sketch.go.txt` | Where the package fits in a sidecar and a controller. Not compiled against any operator |
+
+`operator/` holds what was prepared for percona-server-mysql-operator:
+
+| Path | What it is |
+| --- | --- |
+| `operator/0001-sidecar-snapshot-backups.patch` | The sidecar part, against the operator at commit 88399f3: `snapshotctl`, the changes to the create-backup handler, three endpoints for the controller and their client. It builds and its unit tests pass. It has not run in a cluster |
+| `operator/controller_sketch.go.txt` | The controller part: when to take the VolumeSnapshot, when to answer, when a backup is usable. Not compiled |
 
 ```
 $ cd go

@@ -1,0 +1,1166 @@
+From de9de318ad3d2d7e409a2a348c73cdcdfd6e72ee Mon Sep 17 00:00:00 2001
+From: Satya Bodapati <satya.bodapati@percona.com>
+Date: Fri, 11 Dec 2026 07:49:17 +0000
+Subject: [PATCH] Sidecar support for xtrabackup snapshot backups
+
+With "snapshot": true in the backup request the sidecar starts
+xtrabackup with --snapshot --snapshot-control-fd=3 and keeps the other
+end of the control channel. xtrabackup does not copy the data files: it
+reports when it is ready, waits for the name of the VolumeSnapshot that
+the controller took, and streams only the files that make the snapshot
+consistent.
+
+New endpoints for the controller:
+  GET  /backup/<name>/snapshot        status, also after the backup ended
+  POST /backup/<name>/snapshot-done   the VolumeSnapshot is taken
+  POST /backup/<name>/snapshot-abort  give up
+
+The status is complete only when xtrabackup reported done and the upload
+succeeded. The controller part is not in this commit.
+---
+ build/run-backup.sh                         |   3 +
+ cmd/sidecar/handler/backup/create.go        |  61 ++++-
+ cmd/sidecar/handler/backup/handler.go       |  62 +++++
+ cmd/sidecar/handler/backup/snapshot.go      |  92 +++++++
+ cmd/sidecar/handler/backup/snapshot_test.go | 148 ++++++++++++
+ pkg/xtrabackup/sidecarclient_snapshot.go    | 114 +++++++++
+ pkg/xtrabackup/snapshotctl/control.go       | 255 ++++++++++++++++++++
+ pkg/xtrabackup/snapshotctl/control_test.go  | 238 ++++++++++++++++++
+ pkg/xtrabackup/xtrabackup.go                |   6 +
+ 9 files changed, 976 insertions(+), 3 deletions(-)
+ create mode 100644 cmd/sidecar/handler/backup/snapshot.go
+ create mode 100644 cmd/sidecar/handler/backup/snapshot_test.go
+ create mode 100644 pkg/xtrabackup/sidecarclient_snapshot.go
+ create mode 100644 pkg/xtrabackup/snapshotctl/control.go
+ create mode 100644 pkg/xtrabackup/snapshotctl/control_test.go
+
+diff --git a/build/run-backup.sh b/build/run-backup.sh
+index b5eb6a0..b6cdce3 100755
+--- a/build/run-backup.sh
++++ b/build/run-backup.sh
+@@ -19,6 +19,7 @@ request_data() {
+ 				    "containerOptions": ${CONTAINER_OPTIONS},
+ 				    "verifyTLS": $(json_escape "${VERIFY_TLS}"),
+ 					"incrementalLsn": "$(json_escape "${INCREMENTAL_LSN}")",
++					"snapshot": ${SNAPSHOT_BACKUP:-false},
+ 					"encryptionKeyFile": "$(json_escape "${ENCRYPTION_KEY_FILE}")",
+ 					"encryptionKeyVersion": "$(json_escape "${ENCRYPTION_KEY_FILE_VERSION}")",
+ 				    "s3": {
+@@ -39,6 +40,7 @@ request_data() {
+ 				    "type": "$(json_escape "${STORAGE_TYPE}")",
+ 				    "containerOptions": ${CONTAINER_OPTIONS},
+ 					"incrementalLsn": "$(json_escape "${INCREMENTAL_LSN}")",
++					"snapshot": ${SNAPSHOT_BACKUP:-false},
+ 					"encryptionKeyFile": "$(json_escape "${ENCRYPTION_KEY_FILE}")",
+ 					"encryptionKeyVersion": "$(json_escape "${ENCRYPTION_KEY_FILE_VERSION}")",
+ 				    "gcs": {
+@@ -59,6 +61,7 @@ request_data() {
+ 				    "type": "$(json_escape "${STORAGE_TYPE}")",
+ 				    "containerOptions": ${CONTAINER_OPTIONS},
+ 					"incrementalLsn": "$(json_escape "${INCREMENTAL_LSN}")",
++					"snapshot": ${SNAPSHOT_BACKUP:-false},
+ 					"encryptionKeyFile": "$(json_escape "${ENCRYPTION_KEY_FILE}")",
+ 					"encryptionKeyVersion": "$(json_escape "${ENCRYPTION_KEY_FILE_VERSION}")",
+ 				    "azure": {
+diff --git a/cmd/sidecar/handler/backup/create.go b/cmd/sidecar/handler/backup/create.go
+index 6814291..6ef4222 100644
+--- a/cmd/sidecar/handler/backup/create.go
++++ b/cmd/sidecar/handler/backup/create.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
+ 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
+ 	xb "github.com/percona/percona-server-mysql-operator/pkg/xtrabackup"
++	"github.com/percona/percona-server-mysql-operator/pkg/xtrabackup/snapshotctl"
+ 	"github.com/percona/percona-server-mysql-operator/pkg/xtrabackup/storage"
+ )
+ 
+@@ -129,6 +130,22 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request)
+ 	xtrabackup := exec.CommandContext(gCtx, "xtrabackup", xbArgs...)
+ 	xtrabackup.Env = envs(backupConf)
+ 
++	// A snapshot backup: xtrabackup gets one end of a socket pair as fd 3
++	// and reports on it when it is ready for the snapshot.
++	var snapshotControl *snapshotctl.Control
++	var snapshotChild *os.File
++	if backupConf.Snapshot {
++		snapshotControl, snapshotChild, err = snapshotctl.New()
++		if err != nil {
++			log.Error(err, "snapshot control channel failed")
++			http.Error(w, "backup failed", http.StatusInternalServerError)
++			return
++		}
++		defer snapshotChild.Close() //nolint:errcheck
++		xtrabackup.ExtraFiles = []*os.File{snapshotChild}
++		h.status.setSnapshotControl(backupName, snapshotControl)
++	}
++
+ 	xbOut, err := xtrabackup.StdoutPipe()
+ 	if err != nil {
+ 		log.Error(err, "xtrabackup stdout pipe failed")
+@@ -197,6 +214,11 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request)
+ 			log.Error(err, "failed to start xtrabackup command")
+ 			return err
+ 		}
++		if snapshotChild != nil {
++			// xtrabackup has its own copy. Without this the channel
++			// would not close when xtrabackup exits.
++			snapshotChild.Close() //nolint:errcheck
++		}
+ 
+ 		if _, err := io.Copy(logWriter, xbErr); err != nil {
+ 			log.Error(err, "failed to copy xtrabackup stderr")
+@@ -210,7 +232,27 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request)
+ 		return nil
+ 	})
+ 
+-	if err := g.Wait(); err != nil {
++	if snapshotControl != nil {
++		// Reads the reports of xtrabackup. If xtrabackup reports a
++		// failure, the group is cancelled. If the request is cancelled,
++		// the channel closes and a waiting xtrabackup gives up.
++		g.Go(func() error { return snapshotControl.Run(gCtx) })
++	}
++
++	err = g.Wait()
++	if snapshotControl != nil {
++		if err == nil {
++			err = h.checkBackupMD5Size(req.Context(), &backupConf)
++		}
++		// Complete only if xtrabackup reported done AND the upload
++		// succeeded. Kept after this handler returns.
++		result := snapshotControl.Finish(err)
++		h.status.setSnapshotResult(backupName, result)
++		log.Info("Snapshot backup ended", "state", result.State,
++			"complete", result.Complete, "snapshot", result.SnapshotID,
++			"reason", result.Reason, "message", result.Message)
++	}
++	if err != nil {
+ 		log.Error(err, "backup failed")
+ 
+ 		if getClusterType() == apiv1.ClusterTypeAsync {
+@@ -223,6 +265,11 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request)
+ 		http.Error(w, "backup failed", http.StatusInternalServerError)
+ 		return
+ 	}
++	if backupConf.Snapshot {
++		// The md5 file was checked above, before the final status.
++		log.Info("Snapshot backup finished successfully", "destination", backupConf.Destination, "storage", backupConf.Type)
++		return
++	}
+ 	if err := h.checkBackupMD5Size(req.Context(), &backupConf); err != nil {
+ 		log.Error(err, "check backup md5 file size")
+ 		http.Error(w, "backup failed", http.StatusInternalServerError)
+@@ -253,7 +300,14 @@ func xtrabackupArgs(user, pass string, conf *xb.BackupConfig, generatedDefaultsF
+ 		"--safe-slave-backup",
+ 		"--slave-info",
+ 		"--target-dir=/backup/",
+-		"--databases-exclude=lost+found",
++	)
++	if conf != nil && conf.Snapshot {
++		// A snapshot backup refuses the options that select databases.
++		args = append(args, "--snapshot", "--snapshot-control-fd=3")
++	} else {
++		args = append(args, "--databases-exclude=lost+found")
++	}
++	args = append(args,
+ 		"--user="+user,
+ 		"--password="+pass,
+ 	)
+@@ -271,7 +325,8 @@ func xtrabackupArgs(user, pass string, conf *xb.BackupConfig, generatedDefaultsF
+ 
+ 	args = append(args, customArgs...)
+ 
+-	if conf.IncrementalLsn != "" {
++	// A snapshot backup is always a full backup.
++	if conf.IncrementalLsn != "" && !conf.Snapshot {
+ 		args = append(args, "--incremental-lsn="+conf.IncrementalLsn)
+ 	}
+ 
+diff --git a/cmd/sidecar/handler/backup/handler.go b/cmd/sidecar/handler/backup/handler.go
+index 073b120..f6ca2a2 100644
+--- a/cmd/sidecar/handler/backup/handler.go
++++ b/cmd/sidecar/handler/backup/handler.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/pkg/errors"
+ 
+ 	xb "github.com/percona/percona-server-mysql-operator/pkg/xtrabackup"
++	"github.com/percona/percona-server-mysql-operator/pkg/xtrabackup/snapshotctl"
+ 	"github.com/percona/percona-server-mysql-operator/pkg/xtrabackup/storage"
+ )
+ 
+@@ -43,6 +44,12 @@ func (h *Handler) init() {
+ func (h *Handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+ 	h.init()
+ 
++	// /backup/<name>/snapshot, /snapshot-done and /snapshot-abort
++	if name, action, ok := snapshotRoute(req.URL.Path); ok {
++		h.snapshotHandler(w, req, name, action)
++		return
++	}
++
+ 	switch req.Method {
+ 	case http.MethodGet:
+ 		h.getBackupHandler(w, req)
+@@ -78,6 +85,13 @@ type status struct {
+ 	isRunning         atomic.Bool
+ 	currentBackupConf *xb.BackupConfig
+ 
++	// The snapshot backup that is running, and the final status of the
++	// last one. The final status outlives the xtrabackup process: the
++	// controller asks for it after the backup has ended.
++	snapshotName    string
++	snapshotControl *snapshotctl.Control
++	snapshotResult  *snapshotctl.Status
++
+ 	mu sync.Mutex
+ }
+ 
+@@ -106,3 +120,51 @@ func (s *status) getBackupConfig() *xb.BackupConfig {
+ 	defer s.mu.Unlock()
+ 	return s.currentBackupConf
+ }
++
++// setSnapshotControl registers the running snapshot backup. It replaces
++// what is known about an earlier one.
++func (s *status) setSnapshotControl(name string, ctl *snapshotctl.Control) {
++	s.mu.Lock()
++	s.snapshotName = name
++	s.snapshotControl = ctl
++	s.snapshotResult = nil
++	s.mu.Unlock()
++}
++
++// setSnapshotResult replaces the control of a snapshot backup that has
++// ended with its final status.
++func (s *status) setSnapshotResult(name string, result snapshotctl.Status) {
++	s.mu.Lock()
++	s.snapshotName = name
++	s.snapshotControl = nil
++	s.snapshotResult = &result
++	s.mu.Unlock()
++}
++
++// getSnapshotControl returns the control of the running snapshot backup,
++// or nil if the backup with this name is not running.
++func (s *status) getSnapshotControl(name string) *snapshotctl.Control {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.snapshotName != name {
++		return nil
++	}
++	return s.snapshotControl
++}
++
++// getSnapshotStatus returns the status of a snapshot backup, running or
++// ended. ok is false if nothing is known about a backup with this name.
++func (s *status) getSnapshotStatus(name string) (st snapshotctl.Status, ok bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.snapshotName != name {
++		return st, false
++	}
++	if s.snapshotControl != nil {
++		return s.snapshotControl.Status(), true
++	}
++	if s.snapshotResult != nil {
++		return *s.snapshotResult, true
++	}
++	return st, false
++}
+diff --git a/cmd/sidecar/handler/backup/snapshot.go b/cmd/sidecar/handler/backup/snapshot.go
+new file mode 100644
+index 0000000..d1f1a9b
+--- /dev/null
++++ b/cmd/sidecar/handler/backup/snapshot.go
+@@ -0,0 +1,92 @@
++package backup
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
++
++	xb "github.com/percona/percona-server-mysql-operator/pkg/xtrabackup"
++)
++
++// Actions on a snapshot backup, the last element of the URL path.
++const (
++	snapshotActionStatus = "snapshot"
++	snapshotActionDone   = "snapshot-done"
++	snapshotActionAbort  = "snapshot-abort"
++)
++
++// snapshotRoute splits /backup/<name>/<action> for the snapshot actions.
++func snapshotRoute(urlPath string) (name, action string, ok bool) {
++	parts := strings.Split(strings.Trim(urlPath, "/"), "/")
++	if len(parts) != 3 || parts[0] != "backup" {
++		return "", "", false
++	}
++	switch parts[2] {
++	case snapshotActionStatus, snapshotActionDone, snapshotActionAbort:
++		return parts[1], parts[2], true
++	}
++	return "", "", false
++}
++
++// snapshotHandler serves:
++//
++//	GET  /backup/<name>/snapshot        status of the snapshot backup
++//	POST /backup/<name>/snapshot-done   the VolumeSnapshot is taken
++//	POST /backup/<name>/snapshot-abort  give up
++func (h *Handler) snapshotHandler(w http.ResponseWriter, req *http.Request, name, action string) {
++	log := logf.Log.WithName("sidecar").WithName("snapshot backup").WithValues("name", name, "action", action)
++
++	if err := ValidateBackupName(name); err != nil {
++		http.Error(w, "invalid backup name", http.StatusBadRequest)
++		return
++	}
++
++	if action == snapshotActionStatus {
++		if req.Method != http.MethodGet {
++			http.Error(w, "method not supported", http.StatusMethodNotAllowed)
++			return
++		}
++		st, ok := h.status.getSnapshotStatus(name)
++		if !ok {
++			http.Error(w, "unknown snapshot backup", http.StatusNotFound)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		if err := json.NewEncoder(w).Encode(st); err != nil {
++			log.Error(err, "failed to write status")
++		}
++		return
++	}
++
++	if req.Method != http.MethodPost {
++		http.Error(w, "method not supported", http.StatusMethodNotAllowed)
++		return
++	}
++	ctl := h.status.getSnapshotControl(name)
++	if ctl == nil {
++		http.Error(w, "snapshot backup is not running", http.StatusConflict)
++		return
++	}
++
++	var err error
++	if action == snapshotActionAbort {
++		err = ctl.Abort()
++	} else {
++		var body xb.SnapshotDoneRequest
++		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
++			http.Error(w, "bad request", http.StatusBadRequest)
++			return
++		}
++		err = ctl.Done(body.Snapshot, body.Metadata)
++	}
++	if err != nil {
++		// Not waiting for an answer, or it already has one
++		log.Info("answer refused", "reason", err.Error())
++		http.Error(w, err.Error(), http.StatusConflict)
++		return
++	}
++	log.Info("answer sent to xtrabackup")
++	w.WriteHeader(http.StatusAccepted)
++}
+diff --git a/cmd/sidecar/handler/backup/snapshot_test.go b/cmd/sidecar/handler/backup/snapshot_test.go
+new file mode 100644
+index 0000000..3863baa
+--- /dev/null
++++ b/cmd/sidecar/handler/backup/snapshot_test.go
+@@ -0,0 +1,148 @@
++package backup
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	xb "github.com/percona/percona-server-mysql-operator/pkg/xtrabackup"
++	"github.com/percona/percona-server-mysql-operator/pkg/xtrabackup/snapshotctl"
++)
++
++func TestSnapshotRoute(t *testing.T) {
++	tests := map[string]struct {
++		name, action string
++		ok           bool
++	}{
++		"/backup/b1/snapshot":       {"b1", "snapshot", true},
++		"/backup/b1/snapshot-done":  {"b1", "snapshot-done", true},
++		"/backup/b1/snapshot-abort": {"b1", "snapshot-abort", true},
++		"/backup/b1":                {},
++		"/backup/":                  {},
++		"/backup/info":              {},
++		"/backup/b1/other":          {},
++		"/backup/b1/snapshot/more":  {},
++	}
++	for path, want := range tests {
++		name, action, ok := snapshotRoute(path)
++		assert.Equal(t, want.ok, ok, path)
++		assert.Equal(t, want.name, name, path)
++		assert.Equal(t, want.action, action, path)
++	}
++}
++
++func TestXtrabackupArgsSnapshot(t *testing.T) {
++	args := xtrabackupArgs("u", "p", &xb.BackupConfig{Snapshot: true, IncrementalLsn: "100"}, "")
++	assert.Contains(t, args, "--snapshot")
++	assert.Contains(t, args, "--snapshot-control-fd=3")
++	// refused by xtrabackup in a snapshot backup
++	assert.NotContains(t, args, "--databases-exclude=lost+found")
++	assert.NotContains(t, args, "--incremental-lsn=100")
++
++	args = xtrabackupArgs("u", "p", &xb.BackupConfig{}, "")
++	assert.NotContains(t, args, "--snapshot")
++	assert.Contains(t, args, "--databases-exclude=lost+found")
++}
++
++func snapshotRequest(h *Handler, method, path, body string) *httptest.ResponseRecorder {
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
++	return rec
++}
++
++func snapshotStatus(t *testing.T, h *Handler, name string) snapshotctl.Status {
++	t.Helper()
++	rec := snapshotRequest(h, http.MethodGet, "/backup/"+name+"/snapshot", "")
++	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
++	var st snapshotctl.Status
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
++	return st
++}
++
++// The handlers against a control whose other end plays xtrabackup.
++func TestSnapshotHandlers(t *testing.T) {
++	h := &Handler{}
++
++	ctl, child, err := snapshotctl.New()
++	require.NoError(t, err)
++	xtrabackup, err := net.FileConn(child)
++	require.NoError(t, child.Close())
++	require.NoError(t, err)
++	defer xtrabackup.Close() //nolint:errcheck
++	fromSidecar := bufio.NewReader(xtrabackup)
++
++	runErr := make(chan error, 1)
++	go func() { runErr <- ctl.Run(context.Background()) }()
++
++	// Nothing is known before the backup is registered
++	rec := snapshotRequest(h, http.MethodGet, "/backup/b1/snapshot", "")
++	assert.Equal(t, http.StatusNotFound, rec.Code)
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b1/snapshot-done", `{"snapshot":"vs-1"}`)
++	assert.Equal(t, http.StatusConflict, rec.Code)
++
++	h.status.setSnapshotControl("b1", ctl)
++	assert.Equal(t, "", snapshotStatus(t, h, "b1").State)
++
++	// xtrabackup is not waiting yet
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b1/snapshot-done", `{"snapshot":"vs-1"}`)
++	assert.Equal(t, http.StatusConflict, rec.Code)
++
++	fmt.Fprintln(xtrabackup, `{"v":1,"state":"ready","backup_id":"uuid-1","mode":"keep","from_lsn":10,"timeout":300}`) //nolint:errcheck
++	require.Eventually(t, func() bool {
++		return snapshotStatus(t, h, "b1").State == snapshotctl.StateReady
++	}, 5*time.Second, 10*time.Millisecond)
++	assert.Equal(t, "uuid-1", snapshotStatus(t, h, "b1").BackupID)
++
++	// Another backup name does not reach this one
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b2/snapshot-done", `{"snapshot":"vs-1"}`)
++	assert.Equal(t, http.StatusConflict, rec.Code)
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b1/snapshot-done", `{"snapshot":"bad id"}`)
++	assert.Equal(t, http.StatusConflict, rec.Code)
++	rec = snapshotRequest(h, http.MethodGet, "/backup/b1/snapshot-done", "")
++	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
++
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b1/snapshot-done",
++		`{"snapshot":"vs-1","metadata":{"provider":"csi"}}`)
++	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
++	for _, want := range []string{"meta provider=csi\n", "done vs-1\n"} {
++		line, err := fromSidecar.ReadString('\n')
++		require.NoError(t, err)
++		assert.Equal(t, want, line)
++	}
++
++	// Only one answer
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b1/snapshot-abort", "")
++	assert.Equal(t, http.StatusConflict, rec.Code)
++
++	fmt.Fprintln(xtrabackup, `{"v":1,"state":"done","backup_id":"uuid-1","snapshot_id":"vs-1","lsn_end":20,"binlog_file":"binlog.000002","binlog_pos":157,"gtid_executed":"u:1-3"}`) //nolint:errcheck
++	require.NoError(t, <-runErr)
++
++	// done from xtrabackup, but the handler has not ended: not complete
++	st := snapshotStatus(t, h, "b1")
++	assert.Equal(t, snapshotctl.StateDone, st.State)
++	assert.False(t, st.Complete)
++
++	// What createBackupHandler does when xtrabackup and xbcloud have exited
++	h.status.setSnapshotResult("b1", ctl.Finish(nil))
++
++	st = snapshotStatus(t, h, "b1")
++	assert.True(t, st.Complete)
++	assert.Equal(t, "vs-1", st.SnapshotID)
++	assert.Equal(t, uint64(157), st.BinlogPos)
++	assert.Equal(t, "u:1-3", st.GTIDExecuted)
++
++	// The backup has ended: no answer is taken, the status stays
++	rec = snapshotRequest(h, http.MethodPost, "/backup/b1/snapshot-abort", "")
++	assert.Equal(t, http.StatusConflict, rec.Code)
++	assert.True(t, snapshotStatus(t, h, "b1").Complete)
++}
+diff --git a/pkg/xtrabackup/sidecarclient_snapshot.go b/pkg/xtrabackup/sidecarclient_snapshot.go
+new file mode 100644
+index 0000000..2441f81
+--- /dev/null
++++ b/pkg/xtrabackup/sidecarclient_snapshot.go
+@@ -0,0 +1,114 @@
++package xtrabackup
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/url"
++
++	"github.com/pkg/errors"
++
++	"github.com/percona/percona-server-mysql-operator/pkg/xtrabackup/snapshotctl"
++)
++
++// SnapshotDoneRequest is the body of POST /backup/<name>/snapshot-done.
++type SnapshotDoneRequest struct {
++	// Snapshot is the name of the VolumeSnapshot. xtrabackup stores it
++	// with the backup as the snapshot ID.
++	Snapshot string `json:"snapshot"`
++	// Metadata is stored with the backup. Keys: a-z 0-9 _.
++	Metadata map[string]string `json:"metadata,omitempty"`
++}
++
++// ErrSnapshotBackupUnknown is returned when the sidecar knows nothing
++// about a snapshot backup: it was not started yet, or the sidecar was
++// restarted.
++var ErrSnapshotBackupUnknown = errors.New("the sidecar does not know the snapshot backup")
++
++// ErrSnapshotAnswerRefused is returned when xtrabackup is not waiting for
++// an answer or already has one.
++var ErrSnapshotAnswerRefused = errors.New("xtrabackup does not take an answer")
++
++// SnapshotSidecarClient is what the controller needs for a snapshot
++// backup, in addition to SidecarClient.
++type SnapshotSidecarClient interface {
++	// SnapshotStatus returns the status of the snapshot backup. The
++	// status is still available after the backup has ended.
++	SnapshotStatus(ctx context.Context, name string) (*snapshotctl.Status, error)
++	// SnapshotDone tells xtrabackup that the VolumeSnapshot is taken.
++	SnapshotDone(ctx context.Context, name string, req SnapshotDoneRequest) error
++	// SnapshotAbort tells xtrabackup to give up.
++	SnapshotAbort(ctx context.Context, name string) error
++}
++
++var _ SnapshotSidecarClient = (*sidecarClient)(nil)
++
++func (c *sidecarClient) snapshotURL(name, action string) string {
++	u := url.URL{
++		Host:   c.srcNode + ":" + c.port(),
++		Scheme: "http",
++		Path:   "/backup/" + name + "/" + action,
++	}
++	return u.String()
++}
++
++func (c *sidecarClient) SnapshotStatus(ctx context.Context, name string) (*snapshotctl.Status, error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.snapshotURL(name, "snapshot"), nil)
++	if err != nil {
++		return nil, errors.Wrap(err, "create http request")
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		return nil, errors.Wrap(err, "get snapshot backup status")
++	}
++	defer resp.Body.Close() //nolint:errcheck
++
++	if resp.StatusCode == http.StatusNotFound {
++		return nil, ErrSnapshotBackupUnknown
++	}
++	if resp.StatusCode != http.StatusOK {
++		body, _ := io.ReadAll(resp.Body)
++		return nil, errors.Errorf("get snapshot backup status failed: %s (status: %d)", string(body), resp.StatusCode)
++	}
++	st := new(snapshotctl.Status)
++	if err := json.NewDecoder(resp.Body).Decode(st); err != nil {
++		return nil, errors.Wrap(err, "decode snapshot backup status")
++	}
++	return st, nil
++}
++
++func (c *sidecarClient) SnapshotDone(ctx context.Context, name string, body SnapshotDoneRequest) error {
++	data, err := json.Marshal(body)
++	if err != nil {
++		return errors.Wrap(err, "marshal request")
++	}
++	return c.snapshotAnswer(ctx, c.snapshotURL(name, "snapshot-done"), data)
++}
++
++func (c *sidecarClient) SnapshotAbort(ctx context.Context, name string) error {
++	return c.snapshotAnswer(ctx, c.snapshotURL(name, "snapshot-abort"), nil)
++}
++
++func (c *sidecarClient) snapshotAnswer(ctx context.Context, url string, data []byte) error {
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
++	if err != nil {
++		return errors.Wrap(err, "create http request")
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		return errors.Wrap(err, "answer snapshot backup")
++	}
++	defer resp.Body.Close() //nolint:errcheck
++
++	switch resp.StatusCode {
++	case http.StatusAccepted:
++		return nil
++	case http.StatusConflict:
++		body, _ := io.ReadAll(resp.Body)
++		return errors.Wrap(ErrSnapshotAnswerRefused, string(bytes.TrimSpace(body)))
++	}
++	body, _ := io.ReadAll(resp.Body)
++	return errors.Errorf("answer snapshot backup failed: %s (status: %d)", string(body), resp.StatusCode)
++}
+diff --git a/pkg/xtrabackup/snapshotctl/control.go b/pkg/xtrabackup/snapshotctl/control.go
+new file mode 100644
+index 0000000..3142187
+--- /dev/null
++++ b/pkg/xtrabackup/snapshotctl/control.go
+@@ -0,0 +1,255 @@
++// Package snapshotctl is the parent's end of the channel that xtrabackup
++// opens with --snapshot-control-fd.
++//
++// xtrabackup writes one JSON line per state: ready, finishing, then done or
++// failed. In the ready state it waits for "done <snapshot-id>", optionally
++// preceded by "meta <key>=<value>" lines, or for "abort".
++//
++// The package uses only the standard library, so that it can be copied
++// into the sidecar of an operator.
++package snapshotctl
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"regexp"
++	"sort"
++	"strings"
++	"sync"
++	"syscall"
++)
++
++// States of a snapshot backup, as xtrabackup reports them.
++const (
++	StateReady     = "ready"
++	StateFinishing = "finishing"
++	StateDone      = "done"
++	StateFailed    = "failed"
++)
++
++// Reasons for a failure that are set by this package, not by xtrabackup.
++const (
++	// ReasonPeerLost: the channel closed before xtrabackup reported done.
++	ReasonPeerLost = "peer_lost"
++	// ReasonSidecar: the caller reported an error with Finish, for example
++	// a failed upload of the stash.
++	ReasonSidecar = "sidecar"
++)
++
++// Status is what is known about a snapshot backup. The fields are filled
++// from the lines xtrabackup sends; a field keeps its value when a later
++// line does not have it.
++type Status struct {
++	// State is empty until xtrabackup is ready.
++	State    string `json:"state"`
++	BackupID string `json:"backup_id,omitempty"`
++	FromLSN  uint64 `json:"from_lsn,omitempty"`
++	// Timeout is how many seconds xtrabackup waits in the ready state.
++	Timeout      uint64 `json:"timeout,omitempty"`
++	SnapshotID   string `json:"snapshot_id,omitempty"`
++	LSNEnd       uint64 `json:"lsn_end,omitempty"`
++	BinlogFile   string `json:"binlog_file,omitempty"`
++	BinlogPos    uint64 `json:"binlog_pos,omitempty"`
++	GTIDExecuted string `json:"gtid_executed,omitempty"`
++	Reason       string `json:"reason,omitempty"`
++	Message      string `json:"message,omitempty"`
++	// Complete is set by Finish: xtrabackup reported done AND everything
++	// that stores the stash ended without an error. A backup can be used
++	// only if Complete is true.
++	Complete bool `json:"complete"`
++}
++
++var (
++	snapshotIDRe = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,255}$`)
++	metaKeyRe    = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
++	metaValueRe  = regexp.MustCompile(`^[\x20-\x7e]{0,255}$`)
++)
++
++// MaxMetadata is the number of metadata pairs xtrabackup accepts.
++const MaxMetadata = 32
++
++// Control is the parent's end of the channel.
++type Control struct {
++	conn net.Conn
++
++	mu      sync.Mutex
++	status  Status
++	replied bool
++}
++
++// New creates the channel. The returned file is the end for xtrabackup:
++// put it in exec.Cmd.ExtraFiles[0], which makes it fd 3 in the child, pass
++// --snapshot-control-fd=3, and close the file in the parent right after
++// Cmd.Start.
++func New() (*Control, *os.File, error) {
++	fds, err := syscall.Socketpair(syscall.AF_UNIX,
++		syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
++	if err != nil {
++		return nil, nil, fmt.Errorf("socketpair: %w", err)
++	}
++	parent := os.NewFile(uintptr(fds[0]), "pxb-snapshot-control")
++	child := os.NewFile(uintptr(fds[1]), "pxb-snapshot-control-child")
++
++	conn, err := net.FileConn(parent)
++	parent.Close() //nolint:errcheck // FileConn duplicated it
++	if err != nil {
++		child.Close() //nolint:errcheck
++		return nil, nil, fmt.Errorf("file conn: %w", err)
++	}
++	return &Control{conn: conn}, child, nil
++}
++
++// Status returns the current status.
++func (c *Control) Status() Status {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.status
++}
++
++// Done tells xtrabackup that the snapshot is taken: its point in time is
++// fixed. metadata is stored with the backup and can be nil. Done fails if
++// xtrabackup is not in the ready state or already has an answer.
++func (c *Control) Done(snapshotID string, metadata map[string]string) error {
++	if !snapshotIDRe.MatchString(snapshotID) {
++		return fmt.Errorf("invalid snapshot id %q", snapshotID)
++	}
++	if len(metadata) > MaxMetadata {
++		return fmt.Errorf("%d metadata pairs, at most %d are allowed",
++			len(metadata), MaxMetadata)
++	}
++
++	keys := make([]string, 0, len(metadata))
++	for k, v := range metadata {
++		if !metaKeyRe.MatchString(k) {
++			return fmt.Errorf("invalid metadata key %q", k)
++		}
++		if !metaValueRe.MatchString(v) {
++			return fmt.Errorf("invalid metadata value for key %q", k)
++		}
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++
++	var b strings.Builder
++	for _, k := range keys {
++		fmt.Fprintf(&b, "meta %s=%s\n", k, metadata[k])
++	}
++	fmt.Fprintf(&b, "done %s\n", snapshotID)
++	return c.reply(b.String())
++}
++
++// Abort tells xtrabackup to give up. It fails if xtrabackup is not in the
++// ready state or already has an answer.
++func (c *Control) Abort() error { return c.reply("abort\n") }
++
++func (c *Control) reply(lines string) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	if c.status.State != StateReady {
++		return fmt.Errorf("xtrabackup is not waiting for a snapshot (state %q)",
++			c.status.State)
++	}
++	if c.replied {
++		return errors.New("xtrabackup already has an answer")
++	}
++	// Set before the write: after a failed write the channel is unusable.
++	c.replied = true
++	if _, err := c.conn.Write([]byte(lines)); err != nil {
++		return fmt.Errorf("write to xtrabackup: %w", err)
++	}
++	return nil
++}
++
++func (c *Control) fail(reason, message string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.status.State != StateFailed {
++		c.status.State = StateFailed
++		c.status.Reason = reason
++		c.status.Message = message
++	}
++}
++
++// Run reads the lines of xtrabackup until it reports done or failed, or
++// the channel closes. It returns nil only after done. Run it next to the
++// xtrabackup process, with a context that is cancelled when that process
++// or the upload fails: cancelling closes the channel, which xtrabackup in
++// the ready state takes as the loss of its peer.
++//
++// Run keeps reading while xtrabackup waits for an answer, so a failure in
++// that time, such as the timeout, shows in Status.
++func (c *Control) Run(ctx context.Context) error {
++	defer c.conn.Close() //nolint:errcheck
++
++	stop := context.AfterFunc(ctx, func() { c.conn.Close() }) //nolint:errcheck
++	defer stop()
++
++	r := bufio.NewReader(c.conn)
++	for {
++		line, err := r.ReadBytes('\n')
++		if err != nil {
++			if ctx.Err() != nil {
++				c.fail(ReasonSidecar, "cancelled: "+ctx.Err().Error())
++				return ctx.Err()
++			}
++			c.fail(ReasonPeerLost,
++				"the control channel closed before xtrabackup reported done")
++			return fmt.Errorf("control channel: %w", err)
++		}
++
++		c.mu.Lock()
++		st := c.status
++		if err := json.Unmarshal(line, &st); err != nil {
++			c.mu.Unlock()
++			c.fail("protocol", fmt.Sprintf("bad line from xtrabackup: %q", line))
++			return fmt.Errorf("bad line from xtrabackup %q: %w", line, err)
++		}
++		// Only Finish sets it.
++		st.Complete = false
++		c.status = st
++		c.mu.Unlock()
++
++		switch st.State {
++		case StateDone:
++			return nil
++		case StateFailed:
++			return fmt.Errorf("xtrabackup snapshot backup failed: %s: %s",
++				st.Reason, st.Message)
++		}
++	}
++}
++
++// Finish records how the whole backup ended and returns the final status.
++// Call it once, after xtrabackup and everything that stores its stream
++// have exited, with their error or nil. Keep the returned status for as
++// long as the backup can be asked about: the Control is of no use after
++// this.
++//
++// xtrabackup reports done when it has written its stream. That alone does
++// not mean that the stash is stored; Complete does.
++func (c *Control) Finish(err error) Status {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	switch {
++	case err == nil && c.status.State == StateDone:
++		c.status.Complete = true
++	case c.status.State == StateFailed:
++		// Keep the reason xtrabackup gave.
++	case err != nil:
++		c.status.State = StateFailed
++		c.status.Reason = ReasonSidecar
++		c.status.Message = err.Error()
++	default:
++		c.status.State = StateFailed
++		c.status.Reason = ReasonPeerLost
++		c.status.Message = "xtrabackup exited without reporting done"
++	}
++	return c.status
++}
+diff --git a/pkg/xtrabackup/snapshotctl/control_test.go b/pkg/xtrabackup/snapshotctl/control_test.go
+new file mode 100644
+index 0000000..148069a
+--- /dev/null
++++ b/pkg/xtrabackup/snapshotctl/control_test.go
+@@ -0,0 +1,238 @@
++package snapshotctl
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"strings"
++	"testing"
++	"time"
++)
++
++const readyLine = `{"v":1,"state":"ready","backup_id":"b-1","mode":"keep","from_lsn":100,"timeout":300}`
++
++// peer plays xtrabackup on the other end of the channel.
++type peer struct {
++	conn net.Conn
++	r    *bufio.Reader
++}
++
++func start(t *testing.T) (*Control, *peer, chan error, context.CancelFunc) {
++	t.Helper()
++	ctl, child, err := New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn, err := net.FileConn(child)
++	child.Close() //nolint:errcheck
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() }) //nolint:errcheck
++
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	done := make(chan error, 1)
++	go func() { done <- ctl.Run(ctx) }()
++	return ctl, &peer{conn: conn, r: bufio.NewReader(conn)}, done, cancel
++}
++
++func (p *peer) send(t *testing.T, line string) {
++	t.Helper()
++	if _, err := fmt.Fprintln(p.conn, line); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (p *peer) read(t *testing.T) string {
++	t.Helper()
++	p.conn.SetReadDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck
++	line, err := p.r.ReadString('\n')
++	if err != nil {
++		t.Fatalf("read from parent: %v", err)
++	}
++	return strings.TrimSuffix(line, "\n")
++}
++
++func waitState(t *testing.T, ctl *Control, state string) Status {
++	t.Helper()
++	for i := 0; i < 500; i++ {
++		if st := ctl.Status(); st.State == state {
++			return st
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	t.Fatalf("state %q not reached, status %+v", state, ctl.Status())
++	return Status{}
++}
++
++func waitRun(t *testing.T, done chan error) error {
++	t.Helper()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(5 * time.Second):
++		t.Fatal("Run did not return")
++		return nil
++	}
++}
++
++func TestDone(t *testing.T) {
++	ctl, p, done, _ := start(t)
++
++	if err := ctl.Done("snap-1", nil); err == nil {
++		t.Fatal("Done before ready was accepted")
++	}
++
++	p.send(t, readyLine)
++	st := waitState(t, ctl, StateReady)
++	if st.BackupID != "b-1" || st.FromLSN != 100 || st.Timeout != 300 {
++		t.Fatalf("ready status %+v", st)
++	}
++
++	meta := map[string]string{"provider": "csi", "class": "fast ssd"}
++	if err := ctl.Done("ns/snap-1", meta); err != nil {
++		t.Fatal(err)
++	}
++	for _, want := range []string{"meta class=fast ssd", "meta provider=csi",
++		"done ns/snap-1"} {
++		if got := p.read(t); got != want {
++			t.Fatalf("xtrabackup got %q, want %q", got, want)
++		}
++	}
++	if err := ctl.Abort(); err == nil {
++		t.Fatal("a second answer was accepted")
++	}
++
++	p.send(t, `{"v":1,"state":"finishing","snapshot_id":"ns/snap-1"}`)
++	p.send(t, `{"v":1,"state":"done","backup_id":"b-1","snapshot_id":"ns/snap-1",`+
++		`"lsn_end":200,"binlog_file":"binlog.000003","binlog_pos":157,`+
++		`"gtid_executed":"uuid:1-5"}`)
++	if err := waitRun(t, done); err != nil {
++		t.Fatal(err)
++	}
++
++	st = ctl.Status()
++	if st.State != StateDone || st.Complete {
++		t.Fatalf("status before Finish %+v", st)
++	}
++	// Fields of earlier lines are kept
++	if st.FromLSN != 100 || st.LSNEnd != 200 || st.BinlogPos != 157 ||
++		st.GTIDExecuted != "uuid:1-5" {
++		t.Fatalf("done status %+v", st)
++	}
++	if st = ctl.Finish(nil); !st.Complete || st.State != StateDone {
++		t.Fatalf("status after Finish %+v", st)
++	}
++}
++
++func TestInvalidAnswers(t *testing.T) {
++	ctl, p, _, _ := start(t)
++	p.send(t, readyLine)
++	waitState(t, ctl, StateReady)
++
++	if err := ctl.Done("bad id", nil); err == nil {
++		t.Fatal("a snapshot id with a space was accepted")
++	}
++	if err := ctl.Done(strings.Repeat("a", 256), nil); err == nil {
++		t.Fatal("a snapshot id of 256 characters was accepted")
++	}
++	if err := ctl.Done("ok", map[string]string{"Bad-Key": "v"}); err == nil {
++		t.Fatal("an invalid metadata key was accepted")
++	}
++	if err := ctl.Done("ok", map[string]string{"k": "line\nbreak"}); err == nil {
++		t.Fatal("a metadata value with a newline was accepted")
++	}
++	// None of them used up the one answer
++	if err := ctl.Abort(); err != nil {
++		t.Fatal(err)
++	}
++	if got := p.read(t); got != "abort" {
++		t.Fatalf("xtrabackup got %q", got)
++	}
++}
++
++// A failure while xtrabackup waits for the answer must show in the status.
++func TestFailedWhileWaiting(t *testing.T) {
++	ctl, p, done, _ := start(t)
++	p.send(t, readyLine)
++	waitState(t, ctl, StateReady)
++
++	p.send(t, `{"v":1,"state":"failed","reason":"timeout","message":"no answer"}`)
++	if err := waitRun(t, done); err == nil {
++		t.Fatal("Run returned nil after failed")
++	}
++	st := ctl.Status()
++	if st.State != StateFailed || st.Reason != "timeout" {
++		t.Fatalf("status %+v", st)
++	}
++	if err := ctl.Done("snap-1", nil); err == nil {
++		t.Fatal("Done after failed was accepted")
++	}
++	// Finish keeps the reason of xtrabackup
++	if st = ctl.Finish(errors.New("exit status 1")); st.Reason != "timeout" ||
++		st.Complete {
++		t.Fatalf("status after Finish %+v", st)
++	}
++}
++
++func TestPeerLost(t *testing.T) {
++	ctl, p, done, _ := start(t)
++	p.send(t, readyLine)
++	waitState(t, ctl, StateReady)
++
++	p.conn.Close() //nolint:errcheck
++	if err := waitRun(t, done); err == nil {
++		t.Fatal("Run returned nil after the channel closed")
++	}
++	if st := ctl.Status(); st.State != StateFailed || st.Reason != ReasonPeerLost {
++		t.Fatalf("status %+v", st)
++	}
++}
++
++// Cancelling the context closes the channel: xtrabackup sees its peer go.
++func TestCancel(t *testing.T) {
++	ctl, p, done, cancel := start(t)
++	p.send(t, readyLine)
++	waitState(t, ctl, StateReady)
++
++	cancel()
++	if err := waitRun(t, done); !errors.Is(err, context.Canceled) {
++		t.Fatalf("Run returned %v", err)
++	}
++	p.conn.SetReadDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck
++	if _, err := p.r.ReadString('\n'); err == nil {
++		t.Fatal("xtrabackup did not see the channel close")
++	}
++	if st := ctl.Status(); st.State != StateFailed || st.Reason != ReasonSidecar {
++		t.Fatalf("status %+v", st)
++	}
++}
++
++// done from xtrabackup is not a complete backup if the upload failed.
++func TestUploadFailedAfterDone(t *testing.T) {
++	ctl, p, done, _ := start(t)
++	p.send(t, readyLine)
++	waitState(t, ctl, StateReady)
++	if err := ctl.Done("snap-1", nil); err != nil {
++		t.Fatal(err)
++	}
++	p.send(t, `{"v":1,"state":"done","snapshot_id":"snap-1","lsn_end":200}`)
++	if err := waitRun(t, done); err != nil {
++		t.Fatal(err)
++	}
++
++	st := ctl.Finish(errors.New("xbcloud: exit status 1"))
++	if st.Complete || st.State != StateFailed || st.Reason != ReasonSidecar {
++		t.Fatalf("status %+v", st)
++	}
++}
++
++func TestExitWithoutDone(t *testing.T) {
++	ctl, _, _, _ := start(t)
++	if st := ctl.Finish(nil); st.Complete || st.State != StateFailed {
++		t.Fatalf("status %+v", st)
++	}
++}
+diff --git a/pkg/xtrabackup/xtrabackup.go b/pkg/xtrabackup/xtrabackup.go
+index afd46d2..25b283a 100644
+--- a/pkg/xtrabackup/xtrabackup.go
++++ b/pkg/xtrabackup/xtrabackup.go
+@@ -913,6 +913,12 @@ type BackupConfig struct {
+ 
+ 	// Specify for incremental backups
+ 	IncrementalLsn string `json:"incrementalLsn,omitempty"`
++
++	// Snapshot makes this a snapshot backup: xtrabackup does not copy the
++	// data files. It waits for the controller to take a VolumeSnapshot of
++	// the data volume and streams only the files that make the snapshot
++	// consistent.
++	Snapshot bool `json:"snapshot,omitempty"`
+ }
+ 
+ type BackupConfigS3 struct {
+-- 
+2.53.0
+
